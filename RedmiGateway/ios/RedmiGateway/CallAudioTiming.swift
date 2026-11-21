@@ -188,6 +188,9 @@ struct CallAudioPlaybackBuffer<Frame> {
     private var frames: [Frame] = []
     private var primed = false
     private var lastArrival: TimeInterval?
+    private var firstArrival: TimeInterval?
+    private var highSince: TimeInterval?
+    private var gapHistory: [(at: TimeInterval, need: Int)] = []
     private(set) var generation: UInt64 = 0
     /// Frames handed to AVAudioPlayerNode but not played back yet. The player is kept at
     /// `targetFrames` ahead of real time instead of being fed once per arrival.
@@ -197,26 +200,30 @@ struct CallAudioPlaybackBuffer<Frame> {
     /// reserve was enough. This is the number of real underruns, not every empty player instant.
     private(set) var underruns = 0
     private(set) var maxArrivalGapMs = 0
-    /// The measured downlink delivered 243-298 ms arrival gaps against a nominal 20 ms cadence, and
-    /// the player drained before the next burst arrived. Sixteen frames (320 ms) were only just
-    /// enough and the reserve ratcheted down at every gap until the player underran every few
-    /// seconds. Twenty frames (400 ms) leave room for the next gap, and the player is kept this
-    /// far ahead for the whole call: scheduling every arriving frame immediately let the reserve
-    /// drain at each gap and produced 2-10 underruns per call.
-    private let initialReserveFrames = 20
-    /// 28 * 20 ms = 560 ms. The larger bound is required for the deeper re-prime after a real
-    /// outage and for the burst measured on the Redmi uplink; a 240 ms ceiling dropped the tail
-    /// of every such burst.
+    /// Clean local links (with single-loss redundancy enabled) run smoothly on a 120 ms floor.
+    private let floorReserveFrames = 6
+    /// Opening cover (200 ms) absorbs call-setup Wi-Fi gaps without locking the whole call at 400 ms.
+    private let initialReserveFrames = 10
+    /// 28 * 20 ms = 560 ms ceiling for severe outages or bursts.
     private let maximumScheduledFrames = 28
+    /// Keep the opening 200 ms reserve for two seconds before decaying to the 120 ms floor.
+    private let startupHold: TimeInterval = 2.0
+    /// Fast attack, ten-second decay: remember any real gap for ten seconds, then shed latency.
+    private let historyWindow: TimeInterval = 10.0
+    private let trimHold: TimeInterval = 0.5
+    private let trimSlack = 1
     /// Three frame periods without a scheduled buffer means the player, not merely the network,
     /// has run dry. A single late frame is normal and must not force a re-prime.
     private let starvation: TimeInterval = 0.06
-    private var targetFrames = 20
+    private(set) var targetFrames = 10
 
     mutating func reset() {
         frames.removeAll()
         primed = false
         lastArrival = nil
+        firstArrival = nil
+        highSince = nil
+        gapHistory.removeAll()
         scheduledFrames = 0
         droppedFrames = 0
         underruns = 0
@@ -225,23 +232,47 @@ struct CallAudioPlaybackBuffer<Frame> {
         generation &+= 1
     }
 
+    private mutating func updateTarget(now: TimeInterval) {
+        let cutoff = now - historyWindow
+        gapHistory.removeAll { $0.at < cutoff }
+        var need = floorReserveFrames
+        if let firstArrival, now - firstArrival < startupHold {
+            need = max(need, initialReserveFrames)
+        }
+        for sample in gapHistory where sample.need > need {
+            need = sample.need
+        }
+        targetFrames = min(maximumScheduledFrames, max(floorReserveFrames, need))
+    }
+
     mutating func enqueue(_ frame: Frame, now: TimeInterval) -> [Frame] {
+        if firstArrival == nil { firstArrival = now }
         if let lastArrival {
             let gap = max(0, now - lastArrival)
             maxArrivalGapMs = max(maxArrivalGapMs, Int((gap * 1000).rounded()))
+            if gap > 0.03 {
+                gapHistory.append((at: now, need: reserveFrames(forGap: gap)))
+                if gapHistory.count > 512 { gapHistory.removeFirst(gapHistory.count - 512) }
+            }
             if gap > 0.5 {
                 // A real outage: stale audio is worthless, but the gap it exposed must not be
                 // forgotten - the stream resumes with enough reserve to cover it again.
                 frames.removeAll()
                 primed = false
-                targetFrames = reserveFrames(forGap: gap)
+                highSince = nil
+                updateTarget(now: now)
             } else if primed, scheduledFrames == 0, gap > starvation {
                 // The player had nothing left for three frame periods. Resume after the measured
                 // reserve rather than scheduling one frame into a dry device and repeating holes.
                 underruns += 1
                 primed = false
-                targetFrames = reserveFrames(forGap: gap)
+                highSince = nil
+                updateTarget(now: now)
+            } else {
+                updateTarget(now: now)
             }
+        } else {
+            updateTarget(now: now)
         }
         lastArrival = now
         frames.append(frame)
@@ -251,6 +282,21 @@ struct CallAudioPlaybackBuffer<Frame> {
             if frames.count > maximumQueued {
                 droppedFrames += frames.count - maximumQueued
                 frames.removeFirst(frames.count - maximumQueued)
+            }
+            // Gently shed excess buffered frames once the adaptive target has decayed.
+            let totalBuffered = scheduledFrames + frames.count
+            if totalBuffered > targetFrames + trimSlack, !frames.isEmpty {
+                if let since = highSince {
+                    if now - since >= trimHold {
+                        frames.removeFirst()
+                        droppedFrames += 1
+                        highSince = now
+                    }
+                } else {
+                    highSince = now
+                }
+            } else if totalBuffered <= targetFrames {
+                highSince = nil
             }
         } else if frames.count > targetFrames {
             // Waiting for the reserve: the oldest frames would play after a needlessly long delay.
@@ -281,7 +327,7 @@ struct CallAudioPlaybackBuffer<Frame> {
     }
 
     private func reserveFrames(forGap gap: TimeInterval) -> Int {
-        let need = Int((gap / 0.02).rounded(.up)) + 2
-        return min(maximumScheduledFrames, max(initialReserveFrames, need))
+        let need = Int(max(0, gap / 0.02 - 1e-9).rounded(.up)) + 2
+        return min(maximumScheduledFrames, max(floorReserveFrames, need))
     }
 }

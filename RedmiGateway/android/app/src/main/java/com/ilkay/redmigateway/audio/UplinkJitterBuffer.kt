@@ -244,7 +244,13 @@ class UplinkJitterBuffer {
                 dropped++
                 highSince = nowMs
             }
-        } else highSince = null
+        } else if (queue.size <= minOf(current, floor() + 1)) {
+            // Only clear the hold when the queue actually drains down near the floor. On clumped
+            // Wi-Fi links (e.g. 6 frames / 120 ms) the valley briefly dips into [target+1, target+2]
+            // every clump; clearing there reset the 500 ms hold forever and locked ~120 ms of
+            // excess startup latency for the entire call.
+            highSince = null
+        }
         if (!primed && queue.size >= primeFrames()) {
             primed = true
             hasPrimedOnce = true

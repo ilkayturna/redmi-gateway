@@ -25,11 +25,12 @@ struct CallAudioTimingTests {
         staleAndOverflowingCaptureIsDiscarded()
         staleCaptureCannotEnterRestartedStream()
         playbackMaintainsReserveAndReprimesAfterAGap()
+        playbackAdaptsDownToLowLatencyFloorAndUpOnSpikes()
         oldPlaybackCompletionCannotDrainNewStream()
         playbackCapacityStaysBounded()
         redundantCopyIsUsedOnlyWhenItsOriginalWasLost()
         if failures != 0 { print("\(failures) audio timing regression(s)"); exit(1) }
-        print("PASS: 17 call audio timing regressions")
+        print("PASS: 18 call audio timing regressions")
     }
 
     // Break caught: emitting every frame from one tap callback at the same instant.
@@ -263,66 +264,111 @@ struct CallAudioTimingTests {
         expect(pacer.next(now: 0.3) == 7, "new stream accepts its own capture")
     }
 
-    // Break caught: scheduling every arriving frame immediately. That let the player drain at the
-    // first 263 ms arrival gap (measured: underruns=2,5,7,10 in one 30 s call) because the 320 ms
-    // startup reserve was never maintained. The player now stays twenty frames ahead and refills
-    // on every completion; a gap deeper than the reserve rebuilds a reserve that covers it.
+    // Break caught: scheduling every arriving frame immediately or failing to expand on gaps.
+    // The player starts on a 200 ms opening reserve (10 frames), absorbs moderate gaps without
+    // underrun, and expands to cover a deeper outage on re-prime.
     static func playbackMaintainsReserveAndReprimesAfterAGap() {
         var playback = CallAudioPlaybackBuffer<Int>()
-        for frame in 1...19 {
+        for frame in 1...9 {
             expect(playback.enqueue(frame, now: Double(frame - 1) * 0.02).isEmpty,
-                   "downlink keeps building the jitter reserve")
+                   "downlink keeps building the opening jitter reserve")
         }
-        expect(playback.enqueue(20, now: 0.38) == Array(1...20),
-               "downlink starts with the measured 400 ms reserve")
+        expect(playback.enqueue(10, now: 0.18) == Array(1...10),
+               "downlink starts with the 200 ms opening reserve")
         let generation = playback.generation
 
-        // A 300 ms arrival gap consumes fifteen buffers but leaves five: the player is still
-        // ahead and the next frame refills the reserve instead of starting a silence.
-        for _ in 0..<15 { expect(playback.completed(generation: generation) == nil,
-                                 "the reserve is not refilled without an arrival") }
-        expect(playback.scheduledFrames == 5, "300 ms gap leaves the player ahead")
-        expect(playback.enqueue(21, now: 0.68) == [21],
+        // A 140 ms arrival gap consumes seven buffers but leaves three: the player stays ahead
+        // and the next frame refills without silence.
+        for _ in 0..<7 { expect(playback.completed(generation: generation) == nil,
+                                "the reserve is not refilled without an arrival") }
+        expect(playback.scheduledFrames == 3, "140 ms gap leaves the player ahead")
+        expect(playback.enqueue(11, now: 0.32) == [11],
                "the next arrival refills the maintained reserve")
-        expect(playback.underruns == 0, "the measured 300 ms gap does not underrun")
-        expect(playback.maxArrivalGapMs >= 300, "the arrival gap is visible in diagnostics")
+        expect(playback.underruns == 0, "a 140 ms gap does not underrun")
+        expect(playback.maxArrivalGapMs >= 140, "the arrival gap is visible in diagnostics")
 
         // A real outage drains the player. The re-prime reserve covers the 400 ms gap that caused
         // it, so the same outage cannot repeat immediately.
-        for _ in 0..<6 { playback.completed(generation: generation) }
+        for _ in 0..<4 { playback.completed(generation: generation) }
         expect(playback.scheduledFrames == 0, "the outage drained the player")
-        expect(playback.enqueue(22, now: 1.08).isEmpty,
+        expect(playback.enqueue(12, now: 0.72).isEmpty,
                "a 400 ms gap re-primes instead of playing one frame into a dry player")
         expect(playback.underruns == 1, "the real underrun is visible in diagnostics")
-        for frame in 23...42 {
-            expect(playback.enqueue(frame, now: 1.08 + Double(frame - 22) * 0.02).isEmpty,
+        for frame in 13...32 {
+            expect(playback.enqueue(frame, now: 0.72 + Double(frame - 12) * 0.02).isEmpty,
                    "re-prime waits for the reserve the gap proved necessary")
         }
-        expect(playback.enqueue(43, now: 1.08 + Double(43 - 22) * 0.02) == Array(22...43),
+        expect(playback.enqueue(33, now: 0.72 + Double(33 - 12) * 0.02) == Array(12...33),
                "downlink resumes in order with the deeper 440 ms reserve")
-        expect(playback.enqueue(44, now: 1.08 + Double(44 - 22) * 0.02).isEmpty,
+        expect(playback.enqueue(34, now: 0.72 + Double(34 - 12) * 0.02).isEmpty,
                "a full reserve does not schedule beyond its target")
-        expect(playback.completed(generation: generation) == 44,
+        expect(playback.completed(generation: generation) == 34,
                "one completion releases exactly one queued frame")
+    }
+
+    // Break caught: keeping a fixed 400 ms reserve forever on a clean link (adding ~280 ms of
+    // unnecessary conversation lag) or keeping a spike's 300+ ms reserve after the link recovers.
+    static func playbackAdaptsDownToLowLatencyFloorAndUpOnSpikes() {
+        var playback = CallAudioPlaybackBuffer<Int>()
+        for frame in 1...10 {
+            _ = playback.enqueue(frame, now: Double(frame - 1) * 0.02)
+        }
+        expect(playback.scheduledFrames == 10, "starts at 200 ms opening reserve")
+        let gen = playback.generation
+        var now = 0.20
+        var next = 11
+        for _ in 0..<300 { // 6 seconds of clean 20 ms arrivals
+            playback.completed(generation: gen)
+            _ = playback.enqueue(next, now: now)
+            next += 1
+            now += 0.02
+        }
+        expect(playback.targetFrames == 6, "clean link decays target to 120 ms floor")
+        expect(playback.scheduledFrames == 6, "clean link sheds excess player latency to 120 ms")
+        expect(playback.underruns == 0, "latency decay causes zero underruns")
+
+        // Drain and inject a 250 ms spike -> fast attack to 15 frames (300 ms).
+        for _ in 0..<7 { playback.completed(generation: gen) }
+        expect(playback.scheduledFrames == 0, "player drained before spike")
+        now += 0.23 // total 0.25 s since last arrival (12.5 frames -> ceil 13 + 2 = 15)
+        _ = playback.enqueue(next, now: now)
+        next += 1
+        expect(playback.targetFrames == 15, "250 ms spike raises target immediately to 300 ms")
+        for _ in 0..<14 {
+            now += 0.02
+            _ = playback.enqueue(next, now: now)
+            next += 1
+        }
+        expect(playback.scheduledFrames == 15, "spike reserve is respected")
+
+        // 15 seconds of clean traffic -> decays back to 120 ms floor.
+        for _ in 0..<750 {
+            now += 0.02
+            playback.completed(generation: gen)
+            _ = playback.enqueue(next, now: now)
+            next += 1
+        }
+        expect(playback.targetFrames == 6, "target decays back to 120 ms after 10 s clean window")
+        expect(playback.scheduledFrames == 6, "scheduled frames return to 120 ms floor")
     }
 
     // Break caught: an AVAudioPlayerNode completion from before stop mutating a new stream.
     static func oldPlaybackCompletionCannotDrainNewStream() {
         var playback = CallAudioPlaybackBuffer<Int>()
         let old = playback.generation
-        for frame in 1...19 { _ = playback.enqueue(frame, now: Double(frame - 1) * 0.02) }
+        for frame in 1...9 { _ = playback.enqueue(frame, now: Double(frame - 1) * 0.02) }
         playback.reset()
-        for frame in 4...22 {
+        for frame in 4...12 {
             expect(playback.enqueue(frame, now: 0.1 + Double(frame - 4) * 0.02).isEmpty,
                    "new playback builds its reserve")
         }
-        expect(playback.enqueue(23, now: 0.48) == Array(4...23), "new playback starts")
-        expect(playback.enqueue(24, now: 0.50) == [], "new playback keeps its reserve")
-        for _ in 0..<20 { playback.completed(generation: old) }
-        expect(playback.scheduledFrames == 20, "old completions leave new playback untouched")
-        expect(playback.enqueue(25, now: 0.52) == [],
+        expect(playback.enqueue(13, now: 0.28) == Array(4...13), "new playback starts")
+        expect(playback.enqueue(14, now: 0.30) == [], "new playback keeps its reserve")
+        for _ in 0..<10 { playback.completed(generation: old) }
+        expect(playback.scheduledFrames == 10, "old completions leave new playback untouched")
+        expect(playback.enqueue(15, now: 0.32) == [],
                "old completions cannot force false rebuffer")
-        expect(playback.completed(generation: playback.generation) == 24,
+        expect(playback.completed(generation: playback.generation) == 14,
                "the new stream still releases its queued speech in order")
     }
 
@@ -331,9 +377,9 @@ struct CallAudioTimingTests {
         var playback = CallAudioPlaybackBuffer<Int>()
         var scheduled: [Int] = []
         for frame in 1...30 { scheduled += playback.enqueue(frame, now: 0) }
-        expect(scheduled == Array(1...20), "the player is fed only up to its reserve")
+        expect(scheduled == Array(1...10), "the player is fed only up to its reserve")
         expect(playback.droppedFrames == 2, "downlink overflow is observable in counters")
-        expect(playback.scheduledFrames == 20, "scheduled audio stays at the reserve target")
+        expect(playback.scheduledFrames == 10, "scheduled audio stays at the reserve target")
     }
 
     // Break caught: replaying the redundant copy even when its original arrived (an audible 20 ms

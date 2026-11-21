@@ -634,6 +634,8 @@ object CallManager {
         updatePrimaryCallAndNotify("replacement_window_over")
     }
 
+    private var lastDetailsPublishedKey: String? = null
+
     @Synchronized
     private fun updatePrimaryCallAndNotify(reason: String) {
         adoptReplacementIfDue()
@@ -679,6 +681,11 @@ object CallManager {
                 addedAtMillis = primary.details?.creationTimeMillis?.takeIf { it > 0 } ?: System.currentTimeMillis()
             }
 
+            val detailsKey = "$currentCallId|$currentCallState|$currentPhoneNumber|$isConf|${calls.size}|${waitingCallId ?: ""}"
+            if (reason == "details_changed" && detailsKey == lastDetailsPublishedKey) {
+                return
+            }
+            lastDetailsPublishedKey = detailsKey
             log("Primary call evaluated ($reason): ID=$currentCallId, State=$currentCallState, Number=$currentPhoneNumber, Conf=$isConf")
             notifyStateChanged()
         } else {
@@ -755,6 +762,7 @@ object CallManager {
                 currentCallState = "idle"
                 currentCallId = null
                 currentPhoneNumber = null
+                lastDetailsPublishedKey = null
                 activeSinceMillis = 0L
                 addedAtMillis = 0L
                 clearAnswerAnnouncement()

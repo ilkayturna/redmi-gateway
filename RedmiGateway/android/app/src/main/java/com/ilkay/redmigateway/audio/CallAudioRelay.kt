@@ -100,7 +100,7 @@ object CallAudioRelay : CallManager.CallListener {
     // frames of headroom, but a full buffer is latency: a burst of network frames used to be pushed
     // into the track as fast as it arrived (measured maxWriteMs=71, i.e. the loop was blocked on a
     // full track), which added up to the whole 120 ms to the uplink and starved the loop.
-    private const val UPLINK_PRIME_FRAMES = 4 // ~80 ms of device cushion, filled once at cutover
+    private const val UPLINK_PRIME_FRAMES = 2 // ~40 ms of device cushion, filled once at cutover (measured maxWriteMs=1 ms)
     private const val RAMP_SAMPLES = 32
     private val RAMP_UP = FloatArray(RAMP_SAMPLES) { i ->
         (0.5 * (1.0 - cos(PI * i / RAMP_SAMPLES))).toFloat()

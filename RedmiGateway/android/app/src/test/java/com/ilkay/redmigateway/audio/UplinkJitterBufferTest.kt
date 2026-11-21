@@ -356,5 +356,32 @@ class UplinkJitterBufferTest {
         assertEquals(3, redundant.snapshot().targetFrames)
     }
 
+    // Catches clumped Wi-Fi traffic locking the queue above target forever: on 21.11.2026 09:31
+    // the queue stayed at 12 frames (240 ms) for 25 s against targetFrames=7 because each 6-frame
+    // clump valley dipped briefly to 9 (<= target+2) and cleared highSince before TRIM_HOLD_MS.
+    @Test fun clumpedTrafficAboveTargetStillTrimsExcessLatency() {
+        val buffer = UplinkJitterBuffer()
+        // Initial startup prime (12 frames) + 2 extra frames so valley sits at 8..9 above target=7.
+        for (i in 0 until 12) buffer.offer(frame(i), i * 20L)
+        buffer.poll(220L)
+        // Steady 6-frame Wi-Fi clumps every 120 ms (matches 21.11.2026 09:31: burst=6, target=7).
+        var next = 12
+        var now = 340L
+        for (clump in 0 until 120) {
+            repeat(6) { buffer.offer(frame(next++), now) }
+            repeat(6) { step ->
+                assertTrue(buffer.poll(now + step * 20L) != null)
+            }
+            now += 120L
+        }
+        val snap = buffer.snapshot()
+        assertEquals(0, snap.underruns)
+        // After 14+ seconds of steady 6-frame clumps (target=7), the excess startup latency must
+        // shed down so the valley before the next clump drops to <= 4 frames (peak <= 10) instead
+        // of remaining locked at valley=8..9 (peak=14..15, ~240 ms average).
+        assertTrue("Expected excess latency trimmed (dropped=${snap.dropped}, queued=${snap.queued}, target=${snap.targetFrames})",
+            snap.dropped >= 5 && snap.queued <= 4)
+    }
+
     private fun frame(index: Int) = byteArrayOf(index.toByte())
 }
