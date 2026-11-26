@@ -131,7 +131,7 @@ struct SettingsView: View {
                         Button("Kesin Konum'u aç") { wake.openSettings() }
                     }
                 }
-                Section(header: Text("İzinler"), footer: Text("Mikrofon, görüşme iPhone'dayken konuşmanı Redmi'ye iletmek için; Kişiler, numaraları adlarla göstermek için; Bildirimler, yeni SMS'leri ve cevapsız aramaları haber vermek için kullanılır. Kişilerin iPhone'dan çıkmaz.")) {
+                Section(header: Text("İzinler"), footer: Text("Mikrofon, görüşme iPhone'dayken konuşmanı Redmi'ye iletmek için; Kişiler, numaraları adlarla göstermek için; Bildirimler, yeni SMS'leri ve cevapsız aramaları haber vermek için kullanılır. Kişiler yalnız eşli Redmi'nle yerel ağda şifreli olarak eşitlenir; dış sunucuya gönderilmez.")) {
                     LabeledRow(title: "Mikrofon", value: microphoneText,
                                valueColor: AudioEngine.shared.microphoneAllowed ? .secondary : .red)
                     LabeledRow(title: "Kişiler", value: directory.canRead ? "İzin var" : "İzin yok",

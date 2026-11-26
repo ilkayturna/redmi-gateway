@@ -101,6 +101,7 @@ class GatewayService : Service(), GatewayWebSocketServer.ServerListener {
     // the main thread only: updateNotification runs from this handler or from IPhoneReachability's
     // listener, which posts to the main thread.
     private var lastPostedNotificationText: String? = null
+    private var lastPostedInCall: Boolean? = null
     private var lastPostedNotificationAt = 0L
     private var pendingNotificationText: String? = null
     private val postPendingNotification = Runnable {
@@ -383,9 +384,11 @@ class GatewayService : Service(), GatewayWebSocketServer.ServerListener {
     }
 
     private fun updateNotification(text: String) {
-        if (text == lastPostedNotificationText && pendingNotificationText == null) return
+        val inCall = CallManager.currentCallState !in setOf("idle", "disconnected")
+        if (text == lastPostedNotificationText && inCall == lastPostedInCall && pendingNotificationText == null) return
+        val inCallFlipped = lastPostedInCall != null && inCall != lastPostedInCall
         val waitMs = lastPostedNotificationAt + NOTIFICATION_MIN_INTERVAL_MS - SystemClock.elapsedRealtime()
-        if (waitMs <= 0L) {
+        if (waitMs <= 0L || inCallFlipped) {
             handler.removeCallbacks(postPendingNotification)
             pendingNotificationText = null
             postNotificationNow(text)
@@ -400,6 +403,7 @@ class GatewayService : Service(), GatewayWebSocketServer.ServerListener {
 
     private fun postNotificationNow(text: String) {
         lastPostedNotificationText = text
+        lastPostedInCall = CallManager.currentCallState !in setOf("idle", "disconnected")
         lastPostedNotificationAt = SystemClock.elapsedRealtime()
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.notify(NOTIFICATION_ID, buildNotification(text))

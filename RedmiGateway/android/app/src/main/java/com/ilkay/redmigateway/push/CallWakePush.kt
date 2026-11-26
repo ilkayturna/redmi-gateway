@@ -71,49 +71,55 @@ object CallWakePush {
      * backoff can start from scratch again.
      */
     fun noteSocketHealthy() {
-        if (socketWakeCount > 0) Log.i(TAG, "Socket stayed up after $socketWakeCount idle wake(s)")
+        if (socketWakeCount > 0) Log.i(TAG, "Socket stayed up after $socketWakeCount wake(s)")
         socketWakeCount = 0
         socketWakeNotBefore = 0L
+        lastTransferWakeAt = 0L
     }
 
-    // ---- Waking a phone that has a Bluetooth link but no socket ----
-    //
-    // Measured on the device on 16.10.2026: the iPhone held its Bluetooth link for minutes while
-    // its control socket was gone, and nothing brought it back. A Bluetooth call-state nudge does
-    // not work either, because iOS only opens the socket for a live call state, so an idle nudge
-    // is read and discarded. The silent push does work: its handler calls wakeFromBeacon()
-    // whatever the call state is, and then waits up to twelve seconds for authentication.
-    //
-    // This does change the data promise at the top of the file, so it is deliberately narrow.
-    // It only runs when the socket is genuinely missing, it only runs when the phone is reachable
-    // over Bluetooth (so this is a sleeping phone rather than one that is away), the body is the
-    // same ninety odd bytes with no number and no name, and the wait grows each time: a minute,
-    // then two, then five, then fifteen. A phone that stays asleep costs a couple of kilobytes an
-    // hour, and a phone that wakes stops it immediately.
     private var socketWakeCount = 0
     private var socketWakeNotBefore = 0L
+    private var lastTransferWakeAt = 0L
 
     /**
      * Ask a Bluetooth-reachable but socket-less iPhone to open its control socket.
      *
+     * Idle Bluetooth-linked phones intentionally close their WebSocket in the background (healthy
+     * sleep state), so this refuses to push unless [urgent] is true (live/waiting call, pending
+     * audio transfer, or genuinely undelivered journal delta).
+     *
+     * @param urgent true only when something active actually needs the control socket right now
+     * @param bypassBackoff true for user-initiated "iPhone'a aktar" audio transfers, which bypass
+     *                      the long journal/call backoff subject only to [TRANSFER_WAKE_FLOOR_MS]
      * @return true when a push actually went out, so the caller can log what happened rather than
      *         assume it did.
      */
-    fun wakeMissingSocket(): Boolean {
+    fun wakeMissingSocket(urgent: Boolean = false, bypassBackoff: Boolean = false): Boolean {
         val now = SystemClock.elapsedRealtime()
+        if (!canSendSocketWake(urgent, bypassBackoff, now, socketWakeNotBefore, lastTransferWakeAt)) return false
         if (GatewayService.authenticatedClientCount() > 0) return false
-        if (now < socketWakeNotBefore) return false
-        socketWakeCount++
-        val payload = wakePayload("socket-$socketWakeCount")
-        val started = ApnsSender.sendBackground(payload) { problem ->
-            if (problem != null) Log.w(TAG, "Idle wake push: $problem")
-        }
-        val pause = idleWakePauseMs(socketWakeCount)
-        socketWakeNotBefore = now + pause
-        if (started) {
-            Log.i(TAG, "Idle wake push sent (idle wake $socketWakeCount, next in ${pause / 1000}s)")
+        val callId = if (bypassBackoff) {
+            lastTransferWakeAt = now
+            "transfer-$now"
         } else {
-            Log.w(TAG, "Idle wake push not sent: the iPhone has registered no alert token yet")
+            socketWakeCount++
+            val pause = idleWakePauseMs(socketWakeCount)
+            socketWakeNotBefore = now + pause
+            "socket-$socketWakeCount"
+        }
+        val payload = wakePayload(callId)
+        val started = ApnsSender.sendBackground(payload) { problem ->
+            if (problem != null) Log.w(TAG, "Socket wake push: $problem")
+        }
+        if (started) {
+            if (bypassBackoff) {
+                Log.i(TAG, "Audio-transfer wake push sent (bypassed backoff)")
+            } else {
+                val pauseSec = ((socketWakeNotBefore - now) / 1000L).coerceAtLeast(0L)
+                Log.i(TAG, "Socket wake push sent (wake $socketWakeCount, next in ${pauseSec}s)")
+            }
+        } else {
+            Log.w(TAG, "Socket wake push not sent: the iPhone has registered no alert token yet")
         }
         return started
     }
@@ -161,6 +167,31 @@ object CallWakePush {
  * @param sent how many idle wakes have gone out since a socket last stayed up
  * @return milliseconds to wait before the next one
  */
+/** Minimum spacing between explicit "iPhone'a aktar" transfer wake pushes so double-taps don't spam. */
+internal const val TRANSFER_WAKE_FLOOR_MS = 4_000L
+
+/**
+ * Gate for [CallWakePush.wakeMissingSocket]:
+ * - Non-urgent (idle) callers are always blocked.
+ * - Normal urgent wakes respect the exponential [notBeforeMs] backoff.
+ * - Explicit audio-transfer wakes ([bypassBackoff] = true) bypass long journal/call backoff and
+ *   only enforce a short [transferFloorMs] anti-spam floor.
+ */
+internal fun canSendSocketWake(
+    urgent: Boolean,
+    bypassBackoff: Boolean,
+    nowMs: Long,
+    notBeforeMs: Long,
+    lastTransferAtMs: Long,
+    transferFloorMs: Long = TRANSFER_WAKE_FLOOR_MS,
+): Boolean {
+    if (!urgent) return false
+    if (bypassBackoff) {
+        return lastTransferAtMs == 0L || nowMs - lastTransferAtMs >= transferFloorMs
+    }
+    return nowMs >= notBeforeMs
+}
+
 internal fun idleWakePauseMs(sent: Int): Long = when {
     sent < 3 -> 60_000L
     sent < 6 -> 120_000L

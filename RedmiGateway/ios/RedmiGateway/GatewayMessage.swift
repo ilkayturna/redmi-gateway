@@ -75,6 +75,8 @@ struct AckMessage: Decodable {
     let success: Bool
     /// `client_diag` acks name the payload and the part they confirm, and why a part was refused.
     let id: String?
+    /// `contacts_sync` acks name the sync batch they confirm.
+    let syncId: String?
     let part: Int?
     let error: String?
 }

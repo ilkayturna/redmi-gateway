@@ -33,6 +33,9 @@ final class BLECentralManager: NSObject, ObservableObject {
     private static let maxStateAgeMs: Int64 = 120_000
     /// How often the call state may be read on purpose; wake-ups can arrive close together.
     private static let stateReadThrottle: TimeInterval = 2
+    /// How long active BLE scanning runs when a known peripheral already has a pending OS connect.
+    /// CoreBluetooth's pending connect completes at near-zero power once the Redmi is back in range.
+    private static let knownPeripheralScanLimit: TimeInterval = 15
 
     @Published private(set) var isBluetoothPoweredOn = false
     @Published private(set) var isConnected = false
@@ -56,6 +59,8 @@ final class BLECentralManager: NSObject, ObservableObject {
     private var lastConnectFailure: (code: Int, at: Date)?
     /// Rebuilds a state frame the Redmi had to split into notification sized chunks.
     private var stateFrames = BLEFrameAssembler()
+    /// Stops active BLE scanning after a bounded window when a known peripheral already has a pending connect.
+    private var scanTimeoutTask: Task<Void, Never>?
 
     private let kGatewayId = "ble_paired_device_id"
     private let kPeripheral = "ble_peripheral_uuid"
@@ -87,8 +92,15 @@ final class BLECentralManager: NSObject, ObservableObject {
         if let peripheral, peripheral.state == .disconnected {
             central.connect(peripheral, options: nil)
         }
-        if peripheral?.state != .connected, !central.isScanning {
-            central.scanForPeripherals(withServices: [RedmiGatewayBLEConstants.serviceUUID], options: nil)
+        if peripheral?.state != .connected {
+            if !central.isScanning {
+                central.scanForPeripherals(withServices: [RedmiGatewayBLEConstants.serviceUUID], options: nil)
+            }
+            if peripheral != nil {
+                scheduleScanTimeout()
+            } else {
+                cancelScanTimeout()
+            }
         }
         // The call-wake beacon and every reconnect land here. Read at once for a link that is
         // already up, and once more shortly after for a state the Redmi publishes while the app is
@@ -129,6 +141,7 @@ final class BLECentralManager: NSObject, ObservableObject {
     }
 
     func forgetGateway() {
+        cancelScanTimeout()
         gatewayId = nil
         UserDefaults.standard.removeObject(forKey: kPeripheral)
         if let peripheral { central.cancelPeripheralConnection(peripheral) }
@@ -137,6 +150,27 @@ final class BLECentralManager: NSObject, ObservableObject {
         deviceInfoChar = nil
         controlChar = nil
         isConnected = false
+    }
+
+    private func scheduleScanTimeout() {
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.knownPeripheralScanLimit * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.scanTimeoutTask = nil
+            guard self.central.state == .poweredOn, self.central.isScanning,
+                  let peripheral = self.peripheral, peripheral.state != .connected else { return }
+            if peripheral.state == .disconnected {
+                self.central.connect(peripheral, options: nil)
+            }
+            self.central.stopScan()
+            GatewayConnection.shared.log("Bluetooth scan stopped after \(Int(Self.knownPeripheralScanLimit)) s; waiting on pending connection")
+        }
+    }
+
+    private func cancelScanTimeout() {
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = nil
     }
 
     /// Answer, reject, hang up or acknowledge ringing while the network link is down.
@@ -263,6 +297,7 @@ extension BLECentralManager: CBCentralManagerDelegate {
             if central.state == .poweredOn {
                 self.start()
             } else {
+                self.cancelScanTimeout()
                 self.isConnected = false
                 self.stateChar = nil
                 self.deviceInfoChar = nil
@@ -282,6 +317,7 @@ extension BLECentralManager: CBCentralManagerDelegate {
             guard self.peripheral == nil || self.peripheral?.state == .disconnected else { return }
             self.adopt(peripheral)
             central.connect(peripheral, options: nil)
+            self.scheduleScanTimeout()
         }
     }
 
@@ -289,6 +325,7 @@ extension BLECentralManager: CBCentralManagerDelegate {
         Task { @MainActor in
             guard self.peripheral === peripheral else { return }
             self.isConnected = true
+            self.cancelScanTimeout()
             GatewayConnection.shared.log("Bluetooth connected to the Redmi")
             central.stopScan()
             UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: self.kPeripheral)

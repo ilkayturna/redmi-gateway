@@ -63,6 +63,7 @@ class GatewayWebSocketServer(
         private const val UNDELIVERED_SMS_RESULT_MS = 30 * 60_000L
         const val PROTOCOL = 2
         const val MIN_PROTOCOL = 1
+        internal const val ACTIVE_CONNECTION_LOST_TIMEOUT_SEC = 60
         private const val MAX_FAILURES = 5
         private const val LOCKOUT_MS = 60_000L
         /**
@@ -115,6 +116,7 @@ class GatewayWebSocketServer(
         @Volatile var appBuild = ""
         // Guarded by the peer's monitor, the same lock [send] seals under.
         val health = HealthDelivery()
+        val contactSync = ContactSyncBuffer()
     }
 
     private data class Failures(var count: Int, var lockedUntil: Long)
@@ -122,11 +124,24 @@ class GatewayWebSocketServer(
     var serverListener: ServerListener? = null
     private val peers = ConcurrentHashMap<WebSocket, Peer>()
     private val failures = ConcurrentHashMap<String, Failures>()
+    private val connectionLostLock = Any()
     @Volatile private var audioOwner: WebSocket? = null
 
     init {
         isReuseAddr = true
         isTcpNoDelay = true
+        // Disable Java-WebSocket's 60s background checker while 0 clients are connected;
+        // enabled dynamically whenever at least one client socket is open.
+        connectionLostTimeout = 0
+    }
+
+    private fun syncConnectionLostTimeout() {
+        synchronized(connectionLostLock) {
+            val desired = desiredConnectionLostTimeoutSec(peers.size)
+            if (connectionLostTimeout != desired) {
+                connectionLostTimeout = desired
+            }
+        }
     }
 
     override fun onStart() {
@@ -145,6 +160,7 @@ class GatewayWebSocketServer(
     override fun onOpen(conn: WebSocket, handshake: ClientHandshake?) {
         val peer = Peer(conn)
         peers[conn] = peer
+        syncConnectionLostTimeout()
         Log.i(TAG, "WebSocket opened from ${conn.remoteSocketAddress?.address?.hostAddress ?: "unknown"}")
         val hello = JSONObject()
             .put("type", "hello")
@@ -162,6 +178,8 @@ class GatewayWebSocketServer(
 
     override fun onClose(conn: WebSocket, code: Int, reason: String?, remote: Boolean) {
         val peer = peers.remove(conn)
+        peer?.contactSync?.clear()
+        syncConnectionLostTimeout()
         // Everything needed to tell the five-reconnects-in-forty-six-seconds case apart. `remote`
         // says whether the iPhone closed the socket or this side did, the code says why, the
         // session length separates a real drop from a reconnect on purpose, and the gap since the
@@ -531,7 +549,31 @@ class GatewayWebSocketServer(
                     ContactResolver.put(number, name)
                 }
             }
+            "contacts_sync" -> handleContactsSync(peer, json)
             else -> send(peer, JSONObject().put("type", "error").put("code", "unknown_command").put("command", type))
+        }
+    }
+
+    private fun handleContactsSync(peer: Peer, json: JSONObject) {
+        val syncId = json.optString("syncId").trim().take(64)
+        val part = json.optInt("part", -1)
+        if (peer.protocol < 2) {
+            send(peer, contactsSyncAck(syncId, part, success = false, error = "protocol_required"))
+            return
+        }
+        when (val result = peer.contactSync.accept(json)) {
+            is ContactSyncBuffer.PartResult.Invalid -> {
+                Log.w(TAG, "contacts_sync rejected syncId=$syncId part=$part error=${result.error}")
+                send(peer, contactsSyncAck(syncId, part, success = false, error = result.error))
+            }
+            is ContactSyncBuffer.PartResult.Buffered -> {
+                send(peer, contactsSyncAck(syncId, part, success = true))
+            }
+            is ContactSyncBuffer.PartResult.Complete -> {
+                Log.i(TAG, "contacts_sync complete syncId=${result.syncId} contacts=${result.contacts.size} digest=${result.digest}")
+                ContactResolver.applySyncedContacts(context, result.contacts)
+                send(peer, contactsSyncAck(syncId, part, success = true))
+            }
         }
     }
 
@@ -961,6 +1003,7 @@ class GatewayWebSocketServer(
             audioOwner = null
             CallAudioRelay.disarm("gateway_stopped")
             peers.clear()
+            syncConnectionLostTimeout()
             stop(1000)
             serverListener?.onClientCountChanged(0)
         } catch (e: Exception) {
@@ -1022,6 +1065,14 @@ class GatewayWebSocketServer(
  * @param remote true when the other side closed the socket rather than this one
  * @param sinceLastMessageMs how long before the close the last message arrived
  */
+/**
+ * Java-WebSocket's `connectionLostTimeout` in seconds: disabled (0) when no clients are connected
+ * so the library does not wake up a background scheduler every 60s while idle, and active (60s)
+ * whenever at least one client socket is open so dead clients are detected and closed.
+ */
+internal fun desiredConnectionLostTimeoutSec(peerCount: Int): Int =
+    if (peerCount > 0) GatewayWebSocketServer.ACTIVE_CONNECTION_LOST_TIMEOUT_SEC else 0
+
 internal fun classifyClose(
     authenticated: Boolean,
     code: Int,

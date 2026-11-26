@@ -29,6 +29,11 @@ enum BridgeCrypto {
         hmac(key, Data(label.utf8))
     }
 
+    /// Lowercase hex prefix of SHA-256(data); `prefixBytes = 8` yields a 16-char hex digest.
+    static func sha256Hex(_ data: Data, prefixBytes: Int = 8) -> String {
+        SHA256.hash(data: data).prefix(prefixBytes).map { String(format: "%02x", $0) }.joined()
+    }
+
     static func constantTimeEquals(_ a: Data, _ b: Data) -> Bool {
         let x = [UInt8](a), y = [UInt8](b)
         guard x.count == y.count else { return false }

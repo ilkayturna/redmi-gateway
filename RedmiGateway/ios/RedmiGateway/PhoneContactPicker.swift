@@ -134,7 +134,7 @@ struct FavoriteEntry: Codable, Identifiable, Equatable {
     var id: String { PhoneIdentity.key(number) }
 }
 
-/// The iPhone's own contacts, read on the iPhone only; nothing is sent to the Redmi.
+/// The iPhone's own contacts, mirrored to the paired Redmi over the local encrypted link only.
 @MainActor
 final class PhoneContactDirectory: ObservableObject {
     static let shared = PhoneContactDirectory()

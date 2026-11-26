@@ -431,6 +431,9 @@ struct FavoritesView: View {
     let openSettings: () -> Void
     let openMessages: (String) -> Void
     @State private var showingPicker = false
+    @State private var expandedFavoriteId: String? = nil
+    @State private var detailNumber = ""
+    @State private var showingDetail = false
 
     var body: some View {
         Group {
@@ -446,9 +449,8 @@ struct FavoritesView: View {
                 List {
                     ForEach(directory.favorites) { favorite in
                         let contact = directory.contact(for: favorite.number)
-                        Button {
-                            InAppDial.start(favorite.number)
-                        } label: {
+                        let isExpanded = expandedFavoriteId == favorite.id
+                        VStack(spacing: 8) {
                             HStack(spacing: 12) {
                                 ContactAvatar(name: contact?.name ?? favorite.name ?? "", thumbnail: contact?.thumbnail)
                                 VStack(alignment: .leading, spacing: 2) {
@@ -458,9 +460,44 @@ struct FavoritesView: View {
                                         .font(.footnote).foregroundColor(.secondary)
                                 }
                                 Spacer()
-                                Image(systemName: "phone.fill").foregroundColor(.accentColor)
+                                Image(systemName: "chevron.down")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundColor(.secondary)
+                                    .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                                    .accessibilityHidden(true)
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    expandedFavoriteId = isExpanded ? nil : favorite.id
+                                }
+                            }
+                            if isExpanded {
+                                HStack(spacing: 4) {
+                                    InlineRowActionButton(title: "Ara", systemImage: "phone.fill", tint: .green) {
+                                        expandedFavoriteId = nil
+                                        InAppDial.start(favorite.number)
+                                    }
+                                    InlineRowActionButton(title: "Mesaj", systemImage: "message.fill", tint: .accentColor) {
+                                        expandedFavoriteId = nil
+                                        openMessages(favorite.number)
+                                    }
+                                    InlineRowActionButton(title: "Ayrıntı", systemImage: "person.crop.circle", tint: .primary) {
+                                        expandedFavoriteId = nil
+                                        detailNumber = favorite.number
+                                        showingDetail = true
+                                    }
+                                }
+                                .padding(.vertical, 6)
+                                .padding(.horizontal, 4)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(Color(UIColor.secondarySystemFill))
+                                )
+                                .transition(.opacity.combined(with: .move(edge: .top)))
                             }
                         }
+                        .padding(.vertical, 2)
                         .swipeActions(edge: .leading) {
                             Button { openMessages(favorite.number) } label: { Label("Mesaj", systemImage: "message.fill") }
                                 .tint(.blue)
@@ -472,6 +509,11 @@ struct FavoritesView: View {
                 .listStyle(.plain)
             }
         }
+        .background(
+            NavigationLink(destination: CallDetailView(number: detailNumber, openMessages: openMessages),
+                           isActive: $showingDetail) { EmptyView() }
+                .hidden()
+        )
         .navigationTitle("Favoriler")
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
@@ -492,6 +534,7 @@ struct FavoritesView: View {
             }
         }
         .onAppear { directory.ensureLoaded() }
+        .onDisappear { expandedFavoriteId = nil }
     }
 }
 
@@ -504,6 +547,7 @@ struct RecentsView: View {
     let openSettings: () -> Void
     let openMessages: (String) -> Void
     @State private var missedOnly = false
+    @State private var expandedCallId: Int64? = nil
     @State private var detailNumber = ""
     @State private var showingDetail = false
     @State private var newContactNumber = ""
@@ -523,19 +567,61 @@ struct RecentsView: View {
                 )
             } else {
                 List(items) { call in
-                    RecentRow(call: call, showDetails: { showDetails(call.number) })
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            guard !call.number.isEmpty else { return }
-                            InAppDial.start(call.number)
-                        }
-                        .swipeActions(edge: .leading) {
-                            if !call.number.isEmpty {
-                                Button { openMessages(call.number) } label: { Label("Mesaj", systemImage: "message.fill") }
-                                    .tint(.blue)
+                    let isExpanded = expandedCallId == call.id && !call.number.isEmpty
+                    let isSaved = !call.number.isEmpty && directory.contact(for: call.number) != nil
+                    VStack(spacing: 8) {
+                        RecentRow(call: call, showDetails: { showDetails(call.number) })
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                guard !call.number.isEmpty else { return }
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    expandedCallId = (expandedCallId == call.id) ? nil : call.id
+                                }
                             }
+                        if isExpanded {
+                            HStack(spacing: 4) {
+                                InlineRowActionButton(title: "Ara", systemImage: "phone.fill", tint: .green) {
+                                    expandedCallId = nil
+                                    InAppDial.start(call.number)
+                                }
+                                InlineRowActionButton(title: "Mesaj", systemImage: "message.fill", tint: .accentColor) {
+                                    expandedCallId = nil
+                                    openMessages(call.number)
+                                }
+                                if isSaved {
+                                    InlineRowActionButton(title: "Ayrıntı", systemImage: "person.crop.circle", tint: .primary) {
+                                        expandedCallId = nil
+                                        showDetails(call.number)
+                                    }
+                                } else {
+                                    InlineRowActionButton(title: "Kaydet", systemImage: "person.badge.plus", tint: .primary) {
+                                        expandedCallId = nil
+                                        newContactNumber = call.number
+                                        showingNewContact = true
+                                    }
+                                }
+                                InlineRowActionButton(title: "Kopyala", systemImage: "doc.on.doc", tint: .secondary) {
+                                    UIPasteboard.general.string = call.number
+                                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                                    expandedCallId = nil
+                                }
+                            }
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color(UIColor.secondarySystemFill))
+                            )
+                            .transition(.opacity.combined(with: .move(edge: .top)))
                         }
-                        .contextMenu { actions(for: call) }
+                    }
+                    .swipeActions(edge: .leading) {
+                        if !call.number.isEmpty {
+                            Button { openMessages(call.number) } label: { Label("Mesaj", systemImage: "message.fill") }
+                                .tint(.blue)
+                        }
+                    }
+                    .contextMenu { actions(for: call) }
                 }
                 .listStyle(.plain)
                 .refreshable { GatewayConnection.shared.requestSync() }
@@ -561,12 +647,16 @@ struct RecentsView: View {
         .sheet(isPresented: $showingNewContact) {
             NewContactView(number: newContactNumber) { showingNewContact = false }
         }
+        .onChange(of: missedOnly) { _ in expandedCallId = nil }
         .onAppear {
             directory.ensureLoaded()
             history.recentsVisible = true
             history.markMissedSeen()
         }
-        .onDisappear { history.recentsVisible = false }
+        .onDisappear {
+            history.recentsVisible = false
+            expandedCallId = nil
+        }
         // onAppear does not run again for a tab that is already on screen: coming back to the app
         // on Recents, or a missed call arriving while it is shown, counts as seen as well.
         .onChange(of: scenePhase) { phase in
@@ -629,6 +719,30 @@ extension CallRecord {
 
     var symbol: String {
         type == "outgoing" ? "phone.arrow.up.right" : "phone.arrow.down.left"
+    }
+}
+
+private struct InlineRowActionButton: View {
+    let title: String
+    let systemImage: String
+    let tint: Color
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.body.weight(.semibold))
+                    .foregroundColor(tint)
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
     }
 }
 

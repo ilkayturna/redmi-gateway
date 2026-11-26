@@ -9,6 +9,7 @@ import android.os.Looper
 import android.provider.ContactsContract
 import android.util.Log
 import com.ilkay.redmigateway.RedmiGatewayApp
+import com.ilkay.redmigateway.ble.NetworkUtils
 import com.ilkay.redmigateway.journal.CallJournal
 import com.ilkay.redmigateway.journal.SmsJournal
 import com.ilkay.redmigateway.security.BridgeCrypto
@@ -76,20 +77,46 @@ object PushNotifier : CallManager.CallListener, CallJournal.Listener, SmsJournal
     override fun onLogMessage(message: String) = Unit
 
     private fun maybePushCall(callId: String, number: String? = null) {
-        if (!ApnsSender.isReady || callId == pushedCallId) return
+        if (callId == pushedCallId) return
         val isCurrentRinging = CallManager.currentCallId == callId && CallManager.currentCallState == "ringing"
         val isWaiting = CallManager.waitingCallId == callId
         if (!isCurrentRinging && !isWaiting) return
         if (IncomingCallPresenter.presentedOnIPhoneCallId == callId) return
-        val key = PairingStore.pairedClient()?.key ?: return
-        pushedCallId = callId
+        val mode = decideIncomingCallPushMode(
+            localAddresses = NetworkUtils.localAddresses(),
+            voipReady = ApnsSender.isReady,
+            alertsReady = ApnsSender.alertsReady,
+        )
         val phoneNum = number ?: (if (isWaiting) CallManager.waitingNumber else CallManager.currentPhoneNumber) ?: ""
-        val body = JSONObject()
-            .put("id", callId)
-            .put("n", phoneNum)
-            .put("t", System.currentTimeMillis())
-        ApnsSender.sendVoip(JSONObject().put("p", sealPushRoute(key, body)))
-        CallManager.log("Incoming call (waiting=$isWaiting) pushed to the iPhone through Apple")
+        when (mode) {
+            IncomingCallPushMode.VOIP -> {
+                val key = PairingStore.pairedClient()?.key ?: return
+                pushedCallId = callId
+                val body = JSONObject()
+                    .put("id", callId)
+                    .put("n", phoneNum)
+                    .put("t", System.currentTimeMillis())
+                ApnsSender.sendVoip(JSONObject().put("p", sealPushRoute(key, body)))
+                CallManager.log("Incoming call (waiting=$isWaiting) pushed to the iPhone through Apple")
+            }
+            IncomingCallPushMode.REMOTE_ALERT -> {
+                pushedCallId = callId
+                val caller = contactName(phoneNum) ?: phoneNum.ifBlank { "Gizli numara" }
+                val route = JSONObject().put("number", phoneNum).put("callId", callId)
+                ApnsSender.sendAlert(
+                    title = caller,
+                    body = REMOTE_CALL_ALERT_BODY,
+                    threadId = REMOTE_CALL_THREAD_ID,
+                    collapseId = remoteCallCollapseId(callId),
+                    extra = routeExtra("recents", route),
+                    lifetimeSeconds = 0L,
+                ) { problem ->
+                    if (problem != null) Log.w(TAG, "Remote incoming call alert not accepted: $problem")
+                }
+                CallManager.log("Incoming call (waiting=$isWaiting) sent as remote-network alert (no reachable LAN/hotspot/VPN address)")
+            }
+            IncomingCallPushMode.NONE -> return
+        }
     }
 
     override fun onSmsJournalEntry(entry: SmsJournal.Entry) {
@@ -214,6 +241,29 @@ internal const val HEALTH_CATEGORY = "HEALTH"
 internal const val MISSED_THREAD_ID = "missed"
 internal const val HEALTH_THREAD_ID = "health"
 internal const val VOICEMAIL_THREAD_ID = "voicemail"
+internal const val REMOTE_CALL_THREAD_ID = "ring"
+internal const val REMOTE_CALL_ALERT_BODY = "Redmi'ye arama geliyor (farklı ağ — buradan yanıtlanamaz)"
+
+internal enum class IncomingCallPushMode { NONE, VOIP, REMOTE_ALERT }
+
+/**
+ * Chooses how to push an incoming call over Apple APNs:
+ * - If Redmi has ANY reachable local/hotspot/tethering/VPN IP, send a VoIP push so CallKit rings
+ *   and the iPhone can connect back to answer.
+ * - If Redmi is purely on mobile data ([localAddresses] is empty), a VoIP push is doomed to fail
+ *   CallKit Answer and cause a 45s ghost ring; send an honest standard alert instead.
+ */
+internal fun decideIncomingCallPushMode(
+    localAddresses: List<String>,
+    voipReady: Boolean,
+    alertsReady: Boolean,
+): IncomingCallPushMode = when {
+    localAddresses.isNotEmpty() -> if (voipReady) IncomingCallPushMode.VOIP else IncomingCallPushMode.NONE
+    alertsReady -> IncomingCallPushMode.REMOTE_ALERT
+    else -> IncomingCallPushMode.NONE
+}
+
+internal fun remoteCallCollapseId(callId: String): String = "ring-${callId.take(59)}"
 
 /** Associated data of every sealed push payload; the iPhone opens it with the same bytes. */
 internal val PUSH_AAD: ByteArray = "phonebridge-push".toByteArray(Charsets.UTF_8)

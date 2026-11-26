@@ -119,25 +119,61 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
             server.mainHandler.post {
                 server.transferWakeUntil = android.os.SystemClock.elapsedRealtime() + TRANSFER_WAKE_MS
                 server.updateCallBeacon()
+                if (com.ilkay.redmigateway.service.GatewayService.authenticatedClientCount() == 0 &&
+                    server.listeningCentrals() > 0) {
+                    server.nudgeMissingSocket()
+                }
                 server.mainHandler.postDelayed({ server.updateCallBeacon() }, TRANSFER_WAKE_MS + 200)
             }
         }
     }
 
     private var lastControlSeq = 0L
+    /** Highest new journal seq observed while no WebSocket client was connected. */
+    @Volatile private var pendingJournalCallSeq = 0L
+    @Volatile private var pendingJournalSmsSeq = 0L
+    private var journalNudgeAttempts = 0
 
     // New journal entries change the "k"/"m" fields of the call state, so a sleeping iPhone
     // wakes up for a new SMS or missed call and fetches it.
     private val callJournalListener = object : com.ilkay.redmigateway.journal.CallJournal.Listener {
         override fun onCallJournalEntry(entry: com.ilkay.redmigateway.journal.CallJournal.Entry) {
             notifyJournalChange()
-            if (entry.type == "missed") wakeForNews("missed call")
+            if (entry.type == "missed") {
+                wakeForNews("missed call")
+                noteUndeliveredCallJournal(entry.seq)
+            }
         }
     }
     private val smsJournalListener = object : com.ilkay.redmigateway.journal.SmsJournal.Listener {
         override fun onSmsJournalEntry(entry: com.ilkay.redmigateway.journal.SmsJournal.Entry) {
             notifyJournalChange()
-            if (entry.box == "inbox") wakeForNews("SMS")
+            if (entry.box == "inbox") {
+                wakeForNews("SMS")
+                noteUndeliveredSmsJournal(entry.seq)
+            }
+        }
+    }
+
+    private fun noteUndeliveredCallJournal(seq: Long) {
+        if (com.ilkay.redmigateway.service.GatewayService.authenticatedClientCount() > 0) return
+        mainHandler.post {
+            if (seq > pendingJournalCallSeq) {
+                pendingJournalCallSeq = seq
+                journalNudgeAttempts = 0
+                if (listeningCentrals() > 0) scheduleSocketNudge(SOCKET_NUDGE_FIRST_MS)
+            }
+        }
+    }
+
+    private fun noteUndeliveredSmsJournal(seq: Long) {
+        if (com.ilkay.redmigateway.service.GatewayService.authenticatedClientCount() > 0) return
+        mainHandler.post {
+            if (seq > pendingJournalSmsSeq) {
+                pendingJournalSmsSeq = seq
+                journalNudgeAttempts = 0
+                if (listeningCentrals() > 0) scheduleSocketNudge(SOCKET_NUDGE_FIRST_MS)
+            }
         }
     }
 
@@ -196,6 +232,7 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
     /** When the socket first looked healthy in the current run, or null while it does not. */
     private var socketHealthySince: Long? = null
     private val socketNudge = Runnable { socketNudgeScheduled = false; nudgeMissingSocket() }
+    private val socketHealthyCheck = Runnable { confirmSocketHealthy() }
 
     private fun listeningCentrals() = connectedDevices.count { it !in stoppedListening }
 
@@ -517,9 +554,6 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
         restartBleServer()
         com.ilkay.redmigateway.service.IPhoneReachability.addListener(reachabilityListener)
         linkChanged()
-        // A restart is a common way to end up with a Bluetooth link and no socket, so ask early
-        // rather than waiting for the first periodic check.
-        scheduleSocketNudge(SOCKET_NUDGE_FIRST_MS)
     }
 
     fun updatePort(port: Int) {
@@ -554,8 +588,13 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
         pulseScheduled = false
         pulseUntil = 0L
         mainHandler.removeCallbacks(socketNudge)
+        mainHandler.removeCallbacks(socketHealthyCheck)
         socketNudgeScheduled = false
         socketNudges = 0
+        socketHealthySince = null
+        pendingJournalCallSeq = 0L
+        pendingJournalSmsSeq = 0L
+        journalNudgeAttempts = 0
         stopCallBeacon()
         tearDownGattServerAndAdvertiser()
         Log.i(TAG, "BleServerManager stopped")
@@ -712,7 +751,7 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
         }
 
         val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
             .setConnectable(true)
             .setTimeout(0)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
@@ -774,15 +813,21 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
     // pairing key; the iPhone monitors that region and wakes up to present the call.
 
     private var beaconCallback: AdvertiseCallback? = null
+    private var activeBeaconProfile: CallWakePolicy.BeaconProfile = CallWakePolicy.BeaconProfile.OFF
     private var beaconMajor = 0
     private val beaconCheck = object : Runnable {
         override fun run() {
             updateCallBeacon()
-            if (beaconCallback != null) mainHandler.postDelayed(this, 500)
+            if (beaconCallback != null) {
+                val interval = CallWakePolicy.beaconCheckIntervalMs(activeBeaconProfile)
+                    .coerceAtLeast(CallWakePolicy.BEACON_CHECK_FAST_MS)
+                mainHandler.postDelayed(this, interval)
+            }
         }
     }
 
     private fun updateCallBeacon() {
+        val nowWall = System.currentTimeMillis()
         val ringingHere = CallManager.currentCallState == "ringing" && CallManager.currentDirection == "incoming" &&
             IncomingCallPresenter.presentedOnIPhoneCallId != CallManager.currentCallId
         // An outgoing call wakes the iPhone the same way an incoming one does. A sleeping iPhone
@@ -794,18 +839,27 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
             live = CallManager.currentCallState in setOf("dialing", "connecting", "active"),
             hasControlLink = com.ilkay.redmigateway.service.GatewayService.authenticatedClientCount() > 0,
             addedAtMillis = CallManager.addedAtMillis,
-            nowMillis = System.currentTimeMillis()
+            nowMillis = nowWall
         ) && CallManager.currentDirection == "outgoing"
+        val outgoingAgeMs = if (CallManager.addedAtMillis > 0L) (nowWall - CallManager.addedAtMillis).coerceAtLeast(0L) else 0L
         val pulsing = android.os.SystemClock.elapsedRealtime() < pulseUntil
         // A manual "take the audio" press right now: an iPhone whose screen is off may refuse the
         // pickup, and the region beacon is the only thing that brings the app forward. Bounded to
         // a few seconds, so it never competes with a ringing call.
         val transferring = android.os.SystemClock.elapsedRealtime() < transferWakeUntil &&
             CallManager.currentCallState in setOf("dialing", "connecting", "active")
-        if ((ringingHere || outgoingHere || transferring || pulsing) && shouldBeRunning) {
-            startCallBeacon()
+        val desired = if (shouldBeRunning) {
+            CallWakePolicy.beaconProfile(ringingHere, outgoingHere, transferring, pulsing, outgoingAgeMs)
         } else {
-            stopCallBeacon()
+            CallWakePolicy.BeaconProfile.OFF
+        }
+        when {
+            desired == CallWakePolicy.BeaconProfile.OFF -> stopCallBeacon(resumeIdle = true)
+            beaconCallback == null -> startCallBeacon(desired)
+            desired != activeBeaconProfile -> {
+                stopCallBeacon(resumeIdle = false)
+                startCallBeacon(desired)
+            }
         }
     }
 
@@ -871,11 +925,24 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
                     schedulePulse(delay)
                 }
             }
-            // The Bluetooth link can be healthy while the socket is gone, in which case neither
-            // the beacon nor the pulse above ever fires because iPhoneLinked() says linked. Ask
-            // over Bluetooth instead, and let the check decide whether there is anything to ask.
-            if (!linked || com.ilkay.redmigateway.service.GatewayService.authenticatedClientCount() == 0) {
-                scheduleSocketNudge(SOCKET_NUDGE_FIRST_MS)
+            // A Bluetooth-linked iPhone intentionally closes its WebSocket ~25s after leaving the
+            // screen (healthy idle state). Only schedule a socket wake when something active needs
+            // the control socket (live/waiting call, audio transfer, or undelivered journal delta).
+            val hasSocket = com.ilkay.redmigateway.service.GatewayService.authenticatedClientCount() > 0
+            if (hasSocket) {
+                mainHandler.removeCallbacks(socketNudge)
+                socketNudgeScheduled = false
+                if (socketHealthySince == null) {
+                    socketHealthySince = now
+                    mainHandler.removeCallbacks(socketHealthyCheck)
+                    mainHandler.postDelayed(socketHealthyCheck, SOCKET_HEALTHY_MS)
+                }
+            } else {
+                mainHandler.removeCallbacks(socketHealthyCheck)
+                socketHealthySince = null
+                if (listeningCentrals() > 0 && needsSocketWakeNow(now)) {
+                    scheduleSocketNudge(SOCKET_NUDGE_FIRST_MS)
+                }
             }
             syncIdleAdvertising()
         }
@@ -906,58 +973,103 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
         mainHandler.postDelayed(socketNudge, delayMs)
     }
 
+    private fun clearDeliveredJournalPending() {
+        if (pendingJournalCallSeq > 0L && pendingJournalCallSeq <= com.ilkay.redmigateway.push.PushNotifier.deliveredCallSeq) {
+            pendingJournalCallSeq = 0L
+        }
+        if (pendingJournalSmsSeq > 0L && pendingJournalSmsSeq <= com.ilkay.redmigateway.push.PushNotifier.deliveredSmsSeq) {
+            pendingJournalSmsSeq = 0L
+        }
+    }
+
+    private fun needsSocketWakeNow(now: Long): Boolean {
+        clearDeliveredJournalPending()
+        val hasLiveCall = CallManager.currentCallState !in setOf("idle", "disconnected")
+        val hasWaitingCall = CallManager.waitingCallId != null
+        val transferActive = now < transferWakeUntil
+        val journalDelta = CallWakePolicy.hasUndeliveredJournalDelta(
+            pendingCallSeq = pendingJournalCallSeq,
+            deliveredCallSeq = com.ilkay.redmigateway.push.PushNotifier.deliveredCallSeq,
+            pendingSmsSeq = pendingJournalSmsSeq,
+            deliveredSmsSeq = com.ilkay.redmigateway.push.PushNotifier.deliveredSmsSeq,
+            journalNudgeAttempts = journalNudgeAttempts,
+        )
+        return CallWakePolicy.needsSocketWake(hasLiveCall, hasWaitingCall, transferActive, journalDelta)
+    }
+
+    private fun confirmSocketHealthy() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val hasSocket = shouldBeRunning && com.ilkay.redmigateway.service.GatewayService.authenticatedClientCount() > 0
+        if (!hasSocket) {
+            socketHealthySince = null
+            return
+        }
+        val since = socketHealthySince ?: now.also { socketHealthySince = it }
+        if (CallWakePolicy.isSocketHealthy(since, hasSocket = true, nowMs = now, thresholdMs = SOCKET_HEALTHY_MS)) {
+            if (socketNudges > 0) Log.i(TAG, "Socket healthy for ${(now - since) / 1000}s; wakes reset")
+            socketNudges = 0
+            com.ilkay.redmigateway.push.CallWakePush.noteSocketHealthy()
+        } else {
+            val remaining = (SOCKET_HEALTHY_MS - (now - since)).coerceAtLeast(1_000L)
+            mainHandler.removeCallbacks(socketHealthyCheck)
+            mainHandler.postDelayed(socketHealthyCheck, remaining)
+        }
+    }
+
     /**
-     * The iPhone holds its Bluetooth link but has no socket, so it is reachable and simply asleep
-     * on the wrong half. Push the call state again: iOS treats a Bluetooth call-state notification
-     * as a reason to reconnect, so this is the ask, not a guess.
-     *
-     * Only the socket-missing half is nudged. A phone with no Bluetooth link at all is the beacon's
-     * job, and doing both would wake a phone that is already awake.
+     * Wakes a Bluetooth-linked iPhone whose WebSocket is closed, ONLY when something active needs
+     * the control socket (live/waiting call, audio transfer, or genuinely undelivered journal delta).
+     * When idle, BLE-only is the healthy sleep state and nothing is sent.
      */
     private fun nudgeMissingSocket() {
         if (!shouldBeRunning || PairingStore.pairedClient() == null) return
         if (listeningCentrals() == 0) return
         val now = android.os.SystemClock.elapsedRealtime()
         if (com.ilkay.redmigateway.service.GatewayService.authenticatedClientCount() > 0) {
-            // A socket is up. Do not treat that as recovery straight away: measured on the device,
-            // the iPhone opens the socket, authenticates, and iOS suspends it about fifty
-            // milliseconds later, so clearing the backoff here produced an idle wake every fifteen
-            // seconds. Only a socket that has stayed up for a minute counts.
-            val since = socketHealthySince ?: now.also { socketHealthySince = it }
-            if (now - since >= SOCKET_HEALTHY_MS) {
-                if (socketNudges > 0) Log.i(TAG, "Socket healthy for ${(now - since) / 1000}s; idle wakes stopping")
-                socketNudges = 0
-                com.ilkay.redmigateway.push.CallWakePush.noteSocketHealthy()
-            }
+            confirmSocketHealthy()
             return
         }
+        mainHandler.removeCallbacks(socketHealthyCheck)
         socketHealthySince = null
+        clearDeliveredJournalPending()
+        val hasLiveCall = CallManager.currentCallState !in setOf("idle", "disconnected")
+        val hasWaitingCall = CallManager.waitingCallId != null
+        val transferActive = now < transferWakeUntil
+        val journalDelta = CallWakePolicy.hasUndeliveredJournalDelta(
+            pendingCallSeq = pendingJournalCallSeq,
+            deliveredCallSeq = com.ilkay.redmigateway.push.PushNotifier.deliveredCallSeq,
+            pendingSmsSeq = pendingJournalSmsSeq,
+            deliveredSmsSeq = com.ilkay.redmigateway.push.PushNotifier.deliveredSmsSeq,
+            journalNudgeAttempts = journalNudgeAttempts,
+        )
+        if (!CallWakePolicy.needsSocketWake(hasLiveCall, hasWaitingCall, transferActive, journalDelta)) {
+            return
+        }
         val characteristic = charState
         if (characteristic == null) {
             Log.i(TAG, "Socket missing but the state characteristic is not ready; not nudging")
             return
         }
+        if (!hasLiveCall && !hasWaitingCall && !transferActive && journalDelta) {
+            journalNudgeAttempts++
+        }
         socketNudges++
         // Never silent: this line is how anyone can tell the nudge is happening at all.
-        Log.i(TAG, "iPhone holds a Bluetooth link but no socket; nudge $socketNudges")
+        Log.i(TAG, "iPhone holds a Bluetooth link but no socket; urgent wake nudge $socketNudges (transfer=$transferActive)")
         notifyCharacteristicToSubscribers(characteristic, buildStateBytes())
-        // The Bluetooth state frame alone does not bring the socket back: iOS only reconnects for a
-        // live call state, so an idle one is read and ignored. The silent push is the channel that
-        // does work, because its handler wakes the link whatever the call state is. Sending both
-        // costs almost nothing extra and covers the case where the Bluetooth path is the one that
-        // is broken.
-        com.ilkay.redmigateway.push.CallWakePush.wakeMissingSocket()
-        // Back off as the count grows so a phone that will not wake is not hammered: every 15
-        // seconds for the first few, then every minute, then every five.
+        com.ilkay.redmigateway.push.CallWakePush.wakeMissingSocket(urgent = true, bypassBackoff = transferActive)
+        // Back off as the count grows while the urgent reason remains active.
         val pause = when {
             socketNudges < 4 -> 15_000L
             socketNudges < 10 -> 60_000L
             else -> 5 * 60_000L
         }
-        scheduleSocketNudge(pause)
+        if (needsSocketWakeNow(now)) {
+            scheduleSocketNudge(pause)
+        }
     }
 
-    private fun startCallBeacon() {
+    private fun startCallBeacon(profile: CallWakePolicy.BeaconProfile) {
         if (!hasAdvertisePermission()) return
         if (beaconCallback != null) return
         // One legacy advertising set: the wake beacon needs the advertiser itself.
@@ -974,13 +1086,16 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
             .setIncludeTxPowerLevel(false)
             .addManufacturerData(0x004C, payload)
             .build()
-        // Always the fastest setting: the beacon is the only thing that reaches a suspended iPhone,
-        // and it only burns while a call has no control socket (or during the short reconnect
-        // pulses), so the duty cycle stays around one percent of one radio. A slower interval was
-        // measurably worse: the iPhone took most of a minute to notice the region entry.
+        val highUrgency = profile == CallWakePolicy.BeaconProfile.HIGH_URGENCY
         val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            .setAdvertiseMode(
+                if (highUrgency) AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY
+                else AdvertiseSettings.ADVERTISE_MODE_LOW_POWER
+            )
+            .setTxPowerLevel(
+                if (highUrgency) AdvertiseSettings.ADVERTISE_TX_POWER_HIGH
+                else AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM
+            )
             .setConnectable(false)
             .setTimeout(0)
             .build()
@@ -988,23 +1103,27 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
                 // The wake latency is measured from here to the iPhone's first authenticated packet.
                 if (beaconStartedAt == 0L) beaconStartedAt = android.os.SystemClock.elapsedRealtime()
-                Log.i(TAG, "Call wake beacon on (major $beaconMajor, low latency, high power)")
+                val modeLabel = if (highUrgency) "low latency, high power" else "low power, medium power"
+                Log.i(TAG, "Call wake beacon on (major $beaconMajor, $modeLabel)")
             }
 
             override fun onStartFailure(errorCode: Int) {
                 Log.w(TAG, "Call wake beacon failed: $errorCode")
                 if (beaconCallback === this) {
                     beaconCallback = null
+                    activeBeaconProfile = CallWakePolicy.BeaconProfile.OFF
                 }
             }
         }
         beaconCallback = callback
+        activeBeaconProfile = profile
         try {
             advertiser.startAdvertising(settings, data, callback)
             mainHandler.removeCallbacks(beaconCheck)
-            mainHandler.postDelayed(beaconCheck, 500)
+            mainHandler.postDelayed(beaconCheck, CallWakePolicy.beaconCheckIntervalMs(profile))
         } catch (e: Exception) {
             beaconCallback = null
+            activeBeaconProfile = CallWakePolicy.BeaconProfile.OFF
             Log.w(TAG, "Call wake beacon failed: ${e.javaClass.simpleName}")
         }
     }
@@ -1014,14 +1133,15 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
         return beaconMajor
     }
 
-    private fun stopCallBeacon() {
+    private fun stopCallBeacon(resumeIdle: Boolean = true) {
         val callback = beaconCallback ?: return
         beaconCallback = null
+        activeBeaconProfile = CallWakePolicy.BeaconProfile.OFF
         mainHandler.removeCallbacks(beaconCheck)
         runCatching { if (hasAdvertisePermission()) bluetoothAdapter?.bluetoothLeAdvertiser?.stopAdvertising(callback) }
         Log.i(TAG, "Call wake beacon off")
         // The beacon held the advertiser; hand it back if the iPhone still has to find this Redmi.
-        mainHandler.post { syncIdleAdvertising() }
+        if (resumeIdle) mainHandler.post { syncIdleAdvertising() }
     }
 
     private fun stopAdvertising() {
@@ -1224,7 +1344,14 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
     // CallManager.CallListener implementation
     override fun onCallStateChanged(callId: String, state: String, number: String?) {
         charState?.let { notifyCharacteristicToSubscribers(it, buildStateBytes()) }
-        mainHandler.post { updateCallBeacon() }
+        mainHandler.post {
+            updateCallBeacon()
+            if (state !in setOf("idle", "disconnected") &&
+                com.ilkay.redmigateway.service.GatewayService.authenticatedClientCount() == 0 &&
+                listeningCentrals() > 0) {
+                scheduleSocketNudge(SOCKET_NUDGE_FIRST_MS)
+            }
+        }
         // The beacon is the fast path, a silent push is the guaranteed one: iOS alone decides when
         // it scans for a region, and a measured call took most of a minute to notice it.
         com.ilkay.redmigateway.push.CallWakePush.onCallState(
@@ -1234,7 +1361,14 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
     // CallManager.WaitingListener implementation
     override fun onWaitingCallChanged(callId: String?, number: String?) {
         charState?.let { notifyCharacteristicToSubscribers(it, buildStateBytes()) }
-        mainHandler.post { updateCallBeacon() }
+        mainHandler.post {
+            updateCallBeacon()
+            if (callId != null &&
+                com.ilkay.redmigateway.service.GatewayService.authenticatedClientCount() == 0 &&
+                listeningCentrals() > 0) {
+                scheduleSocketNudge(SOCKET_NUDGE_FIRST_MS)
+            }
+        }
     }
 
     override fun onLogMessage(message: String) {}

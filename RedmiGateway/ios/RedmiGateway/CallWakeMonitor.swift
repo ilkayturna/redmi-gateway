@@ -30,6 +30,7 @@ final class CallWakeMonitor: NSObject, ObservableObject {
 
     private let manager = CLLocationManager()
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var wakeTimeoutTask: Task<Void, Never>?
     /// iOS asks about "Always" only once after "While Using"; remembered so the button then goes
     /// straight to Settings.
     private let kAlwaysAsked = "call_wake_always_asked"
@@ -77,10 +78,14 @@ final class CallWakeMonitor: NSObject, ObservableObject {
                beacon.identifier == "\(callWakeRegionIdentifier).\(major)" {
                 present.insert(major)
             } else {
+                if let beacon = region as? CLBeaconRegion { manager.stopRangingBeacons(in: beacon) }
                 manager.stopMonitoring(for: region)
             }
         }
-        guard let wanted else { return }
+        guard let wanted else {
+            stopRanging()
+            return
+        }
         let missing = callWakeMajors.filter { !present.contains($0) }
         for major in missing {
             let region = CLBeaconRegion(uuid: wanted, major: major, identifier: "\(callWakeRegionIdentifier).\(major)")
@@ -146,9 +151,12 @@ final class CallWakeMonitor: NSObject, ObservableObject {
             backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "incoming-call") {
                 Task { @MainActor in CallWakeMonitor.shared.endBackgroundTask() }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 25) {
-                Task { @MainActor in CallWakeMonitor.shared.endBackgroundTask() }
-            }
+        }
+        wakeTimeoutTask?.cancel()
+        wakeTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 25_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.endBackgroundTask()
         }
         BLECentralManager.shared.start()
         GatewayConnection.shared.wakeFromBeacon()
@@ -167,7 +175,7 @@ final class CallWakeMonitor: NSObject, ObservableObject {
         }
     }
 
-    /// Called when the link comes up: the wake is over, so the radio goes quiet again.
+    /// Called when the link comes up or the wake window ends: the radio goes quiet again.
     func stopRanging() {
         for case let region as CLBeaconRegion in manager.rangedRegions where isCallWakeRegion(region) {
             manager.stopRangingBeacons(in: region)
@@ -175,6 +183,13 @@ final class CallWakeMonitor: NSObject, ObservableObject {
     }
 
     private func endBackgroundTask() {
+        wakeTimeoutTask?.cancel()
+        wakeTimeoutTask = nil
+        let wasRanging = manager.rangedRegions.contains(where: isCallWakeRegion)
+        stopRanging()
+        if wasRanging {
+            GatewayConnection.shared.log("Call wake ranging stopped: wake window ended")
+        }
         guard backgroundTask != .invalid else { return }
         UIApplication.shared.endBackgroundTask(backgroundTask)
         backgroundTask = .invalid

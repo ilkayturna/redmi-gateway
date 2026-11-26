@@ -2,6 +2,7 @@ import AVFoundation
 import CallKit
 import Foundation
 import UIKit
+import UserNotifications
 
 /// Presents the Redmi's cellular calls with CallKit and moves their audio to the iPhone.
 ///
@@ -265,6 +266,7 @@ final class CallKitManager: NSObject, CXProviderDelegate {
             callIdsBeforeDial = []
         }
         if audioCallUuid == uuid { handOverOrStopAudio() }
+        if states.isEmpty { GatewayConnection.shared.updateCallCadence() }
     }
 
     /// The call that owned the audio is gone from this iPhone (ended, merged away or refused).
@@ -539,6 +541,7 @@ final class CallKitManager: NSObject, CXProviderDelegate {
         outgoing.insert(uuid)
         pickups.insert(uuid)
         connectedOutgoing.insert(uuid)
+        connection.updateCallCadence()
         let action = CXStartCallAction(call: uuid, handle: handle(for: call.number))
         callController.request(CXTransaction(action: action)) { error in
             guard error != nil else { return }
@@ -754,6 +757,7 @@ final class CallKitManager: NSObject, CXProviderDelegate {
         states[uuid] = "ringing"
         if let number, !number.isEmpty { numbers[uuid] = number }
         incoming.insert(uuid)
+        GatewayConnection.shared.updateCallCadence()
         AudioEngine.shared.prepareSession()
         provider.reportNewIncomingCall(with: uuid, update: callUpdate(number: number)) { error in
             Task { @MainActor in
@@ -778,32 +782,62 @@ final class CallKitManager: NSObject, CXProviderDelegate {
 
     /// How long a call shown only because of an Apple push may ring without the Redmi confirming it.
     private static let unconfirmedRingLimit: TimeInterval = 45
+    /// Shorter cap when connection attempts have already failed and Bluetooth is not ready (e.g.
+    /// the two phones are on different networks), so a pushed call does not ghost-ring for 45 s.
+    private static let unconfirmedRingUnreachableLimit: TimeInterval = 20
 
     /// Ends a pushed ring that the Redmi never confirmed.
     ///
     /// A push only says that a call started. When the caller gives up before this iPhone reaches the
     /// Redmi (away from home, the VPN slow to come back), nothing ever says the call ended and the
-    /// iPhone rang on for good. After 45 s without the Redmi reporting the call as ringing it is
-    /// ended as unanswered; a call the Redmi did confirm is left to the Redmi's own state. The id is
-    /// not kept as ended, so a "ringing" that still arrives from the Redmi presents the call again
-    /// instead of being refused as a repeat.
+    /// iPhone rang on for good. After 45 s without the Redmi reporting the call as ringing — or 20 s
+    /// if connection attempts have already failed and Bluetooth is not ready — it is ended as
+    /// unanswered; a call the Redmi did confirm is left to the Redmi's own state. The id is not kept
+    /// as ended, so a "ringing" that still arrives from the Redmi presents the call again instead of
+    /// being refused as a repeat.
     private func startRingWatchdog(uuid: UUID) {
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(Self.unconfirmedRingLimit * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(Self.unconfirmedRingUnreachableLimit * 1_000_000_000))
             guard let self else { return }
-            let ringing = self.incoming.contains(uuid) && self.states[uuid] == "ringing"
-            let stillRinging = ringing && !self.answeredHere.contains(uuid)
-            if !stillRinging {
-                GatewayConnection.shared.log("Ring watchdog: the pushed call was answered or has ended")
-            } else if self.ringConfirmed.contains(uuid) {
-                GatewayConnection.shared.log("Ring watchdog: the Redmi confirmed the pushed call; it keeps ringing")
-            } else {
-                let rawId = self.callIdByUuid[uuid]
-                GatewayConnection.shared.log("Ring watchdog: the Redmi never confirmed the pushed call in \(Int(Self.unconfirmedRingLimit)) s; ending it as unanswered")
-                self.end(uuid, reason: .unanswered)
-                if let rawId { self.endedCallIds.removeValue(forKey: rawId) }
+            if self.settleRingWatchdogIfDone(uuid: uuid) { return }
+            let connection = GatewayConnection.shared
+            let bleReady = BLECentralManager.shared.isReady
+            let linkInFlight = connection.state == .authenticated
+                || connection.state == .connected
+                || (connection.state == .connecting && !connection.hasFailedConnectAttempt)
+            if !bleReady && !linkInFlight {
+                self.endUnconfirmedPushedRing(uuid: uuid, after: Int(Self.unconfirmedRingUnreachableLimit),
+                                              detail: " (Redmi unreachable)")
+                return
             }
+            let remaining = max(0, Self.unconfirmedRingLimit - Self.unconfirmedRingUnreachableLimit)
+            try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            if self.settleRingWatchdogIfDone(uuid: uuid) { return }
+            self.endUnconfirmedPushedRing(uuid: uuid, after: Int(Self.unconfirmedRingLimit), detail: "")
         }
+    }
+
+    /// Returns true when the pushed call no longer needs the ring watchdog.
+    private func settleRingWatchdogIfDone(uuid: UUID) -> Bool {
+        let ringing = incoming.contains(uuid) && states[uuid] == "ringing"
+        let stillRinging = ringing && !answeredHere.contains(uuid)
+        if !stillRinging {
+            GatewayConnection.shared.log("Ring watchdog: the pushed call was answered or has ended")
+            return true
+        }
+        if ringConfirmed.contains(uuid) {
+            GatewayConnection.shared.log("Ring watchdog: the Redmi confirmed the pushed call; it keeps ringing")
+            return true
+        }
+        return false
+    }
+
+    private func endUnconfirmedPushedRing(uuid: UUID, after seconds: Int, detail: String) {
+        let rawId = callIdByUuid[uuid]
+        GatewayConnection.shared.log("Ring watchdog: the Redmi never confirmed the pushed call in \(seconds) s\(detail); ending it as unanswered")
+        end(uuid, reason: .unanswered)
+        if let rawId { endedCallIds.removeValue(forKey: rawId) }
     }
 
     /// The Redmi's own state says no call is live: a state reply without a call, or Bluetooth "idle".
@@ -950,6 +984,7 @@ final class CallKitManager: NSObject, CXProviderDelegate {
         numbers[uuid] = clean
         outgoing.insert(uuid)
         pendingOutgoing = uuid
+        connection.updateCallCadence()
 
         let presented = incoming.union(outgoing)
         let toHold = callController.callObserver.calls
@@ -1287,6 +1322,7 @@ final class CallKitManager: NSObject, CXProviderDelegate {
         holdRequestedAt.removeAll()
         answerHoldingCurrent.removeAll()
         holdAnswerAt.removeAll()
+        GatewayConnection.shared.updateCallCadence()
     }
 
     func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
@@ -1306,6 +1342,7 @@ final class CallKitManager: NSObject, CXProviderDelegate {
                 // The call still rings on the Redmi: bring the link back so the next tap can reach it.
                 answerRefused.insert(uuid)
                 connection.reconnectNow(reason: "answer without a link")
+                postAnswerUnreachableNotification(callId: rawId)
             }
             action.fail()
             return
@@ -1355,6 +1392,29 @@ final class CallKitManager: NSObject, CXProviderDelegate {
         AudioEngine.shared.warmUp()
         audioPathLog("warmUp finished")
         action.fulfill()
+    }
+
+    /// Explains on the lock screen why CallKit dropped an answer tap when the Redmi is unreachable.
+    /// `lastCallError` only renders inside the app, so without a local banner a failed tap looks
+    /// like a silent drop. A per-call identifier collapses repeated taps into one banner.
+    private func postAnswerUnreachableNotification(callId: String) {
+        let content = UNMutableNotificationContent()
+        content.title = "Yanıtlanamadı"
+        content.body = "Redmi farklı ağda; arama Redmi'de çalıyor."
+        content.sound = .default
+        content.interruptionLevel = .active
+        content.threadIdentifier = "call-unreachable"
+        let identifier = "answer-unreachable-\(callId)"
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil)) { error in
+            let code = error.map { ($0 as NSError).code }
+            Task { @MainActor in
+                if let code {
+                    GatewayConnection.shared.log("Answer-unreachable notification failed (\(code))")
+                } else {
+                    GatewayConnection.shared.log("Answer-unreachable notification posted")
+                }
+            }
+        }
     }
 
     /// Repeats the audio request after an answer until the audio actually moves here.

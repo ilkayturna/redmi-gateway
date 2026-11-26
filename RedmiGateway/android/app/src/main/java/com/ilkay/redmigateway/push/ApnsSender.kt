@@ -108,11 +108,13 @@ object ApnsSender {
      */
     fun sendAlert(
         title: String, body: String, threadId: String, collapseId: String,
-        category: String? = null, extra: JSONObject? = null, done: ((String?) -> Unit)? = null
+        category: String? = null, extra: JSONObject? = null,
+        lifetimeSeconds: Long = ALERT_LIFETIME_SECONDS,
+        done: ((String?) -> Unit)? = null,
     ) {
         val payload = alertPayload(title, body, threadId, category, extra)
         post("alert", BUNDLE_ID, KEY_ALERT_TOKEN, payload, collapseId, done, retry = true,
-            expiration = apnsExpiration(System.currentTimeMillis(), ALERT_LIFETIME_SECONDS))
+            expiration = apnsExpiration(System.currentTimeMillis(), lifetimeSeconds))
     }
 
     /**

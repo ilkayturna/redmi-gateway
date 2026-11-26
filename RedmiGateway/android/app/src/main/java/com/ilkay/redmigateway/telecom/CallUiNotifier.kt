@@ -1,19 +1,25 @@
 package com.ilkay.redmigateway.telecom
 
+import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.ContactsContract
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
+import androidx.core.content.ContextCompat
+import com.ilkay.redmigateway.audio.CallAudioRelay
 import com.ilkay.redmigateway.server.ContactResolver
+import com.ilkay.redmigateway.service.GatewayService
 import com.ilkay.redmigateway.ui.CallActivity
 import com.ilkay.redmigateway.ui.PhoneActivity
 
@@ -40,6 +46,59 @@ object CallUiNotifier : CallManager.CallListener {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var appContext: Context? = null
     @Volatile private var channelsReady = false
+    private var screenOnRegistered = false
+
+    private val screenOnReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != Intent.ACTION_SCREEN_ON) return
+            mainHandler.post { handleScreenOn() }
+        }
+    }
+
+    private fun registerScreenOnReceiver(context: Context) {
+        if (screenOnRegistered) return
+        runCatching {
+            ContextCompat.registerReceiver(
+                context.applicationContext,
+                screenOnReceiver,
+                IntentFilter(Intent.ACTION_SCREEN_ON),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            screenOnRegistered = true
+        }.onFailure { Log.w(TAG, "Could not register screen-on receiver: ${it.javaClass.simpleName}") }
+    }
+
+    private fun unregisterScreenOnReceiver(context: Context?) {
+        if (!screenOnRegistered) return
+        screenOnRegistered = false
+        val ctx = context?.applicationContext ?: return
+        runCatching { ctx.unregisterReceiver(screenOnReceiver) }
+            .onFailure { Log.w(TAG, "Could not unregister screen-on receiver: ${it.javaClass.simpleName}") }
+    }
+
+    private fun handleScreenOn() {
+        val context = appContext ?: return
+        if (!CallManager.isCallLive()) {
+            unregisterScreenOnReceiver(context)
+            return
+        }
+        val state = CallManager.currentCallState
+        val callId = CallManager.currentCallId
+        if (state == "ringing" && CallUiState.shouldAutoOpen(callId)) {
+            post(context, callId ?: "none", "ringing", CallManager.currentPhoneNumber, forceScreenOn = true)
+        }
+        val keyguardLocked = context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+        val audioOnRedmi = CallAudioRelay.owner == CallAudioRelay.Owner.REDMI
+        if (shouldLaunchCallOnScreenWake(state, callId, keyguardLocked, audioOnRedmi)) {
+            runCatching {
+                context.startActivity(
+                    Intent(context, CallActivity::class.java).addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    )
+                )
+            }.onFailure { Log.w(TAG, "Could not open CallActivity on screen wake: ${it.javaClass.simpleName}") }
+        }
+    }
 
     fun start(context: Context) {
         if (appContext != null) return
@@ -49,9 +108,11 @@ object CallUiNotifier : CallManager.CallListener {
     }
 
     fun stop() {
-        if (appContext == null) return
+        val context = appContext ?: return
         CallManager.removeListener(this)
-        appContext?.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+        unregisterScreenOnReceiver(context)
+        context.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+        lastPostedSignature = null
         appContext = null
     }
 
@@ -64,11 +125,15 @@ object CallUiNotifier : CallManager.CallListener {
                 if (CallManager.isCallLive()) {
                     return@post
                 }
+                unregisterScreenOnReceiver(context)
+                CallUiState.clearMinimized()
                 manager?.cancel(NOTIFICATION_ID)
                 lastPostedSignature = null
+                GatewayService.refreshStatus()
                 return@post
             }
             post(context, callId, state, number)
+            GatewayService.refreshStatus()
         }
     }
 
@@ -93,7 +158,14 @@ object CallUiNotifier : CallManager.CallListener {
      */
     private var lastPostedSignature: String? = null
 
-    private fun post(context: Context, callId: String, state: String, number: String?) {
+    private fun post(
+        context: Context,
+        callId: String,
+        state: String,
+        number: String?,
+        forceScreenOn: Boolean = false,
+    ) {
+        registerScreenOnReceiver(context)
         val manager = context.getSystemService(NotificationManager::class.java)
         run {
             val isConf = CallManager.isConference
@@ -102,12 +174,13 @@ object CallUiNotifier : CallManager.CallListener {
                 number.isNullOrBlank() -> "Gizli numara"
                 else -> ContactResolver.getCached(number) ?: resolveCallerName(context, number)
             }
-            // Only a ringing Redmi takes over its screen. While the iPhone is being given its few
-            // seconds to show the call, this phone is in a pocket and a full-screen intent would
-            // light it up with Answer and Reject exposed (23.10.2026 16:53). RedmiRinger calls
-            // onRedmiRinging the moment it decides to ring here, which adds the screen.
-            val fullScreen = state == "ringing" && RedmiRinger.isRinging
-            val signature = if (state == "ringing") "ring|$callId|$caller|$fullScreen" else "call|$callId|$caller|$isConf"
+            // Pocket-dark rule preserved: when the screen is OFF and Redmi is not ringing itself,
+            // stay on QUIET_CHANNEL with no full-screen intent so the pocket never lights up.
+            // When the user already has the Redmi screen ON (phone in hand) or wakes it manually,
+            // upgrade ringing to the silent high-importance CHANNEL + CallStyle + fullScreenIntent.
+            val screenOn = forceScreenOn || (context.getSystemService(PowerManager::class.java)?.isInteractive == true)
+            val highVisibility = shouldUseHighVisibilityCallNotification(state, RedmiRinger.isRinging, screenOn)
+            val signature = if (state == "ringing") "ring|$callId|$caller|$highVisibility" else "call|$callId|$caller|$isConf"
             if (signature == lastPostedSignature) return
             lastPostedSignature = signature
             val person = Person.Builder().setName(caller).setImportant(true).build()
@@ -118,20 +191,18 @@ object CallUiNotifier : CallManager.CallListener {
                 ),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            // Everything except a ringing Redmi goes to the quiet channel. The ROM's ambient display
-            // lights the screen for every interruptive notification: measured on 25.10.2026 at
-            // 12:17:39 (incoming call shown on the iPhone) and 12:18:03 (outgoing call), the Redmi's
-            // screen came on in the pocket with no wake-up behind it, only this row on the high channel.
-            val builder = NotificationCompat.Builder(context, if (fullScreen) CHANNEL else QUIET_CHANNEL)
+            // Everything except a high-visibility ringing notification goes to the quiet channel
+            // so the ROM's ambient display does not wake the phone in a pocket.
+            val builder = NotificationCompat.Builder(context, if (highVisibility) CHANNEL else QUIET_CHANNEL)
                 .setSmallIcon(android.R.drawable.sym_action_call)
                 .setContentIntent(screen)
                 .setCategory(NotificationCompat.CATEGORY_CALL)
-                .setPriority(if (fullScreen) NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_LOW)
-                .setSilent(!fullScreen)
+                .setPriority(if (highVisibility) NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_LOW)
+                .setSilent(!highVisibility)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setOngoing(true)
 
-            if (state == "ringing" && fullScreen) {
+            if (state == "ringing" && highVisibility) {
                 builder.setStyle(
                     NotificationCompat.CallStyle.forIncomingCall(
                         person,
@@ -361,3 +432,30 @@ class CallActionReceiver : BroadcastReceiver() {
 /** The title of the Redmi's missed-call row: Telecom's count, as a person would say it. */
 internal fun missedCallsTitle(count: Int): String =
     if (count > 1) "$count cevapsız arama" else "Cevapsız arama"
+
+/**
+ * Whether an incoming call notification should use the silent high-importance channel + CallStyle
+ * + fullScreenIntent. Preserves pocket-dark mode when screen is OFF and Redmi is not ringing.
+ */
+internal fun shouldUseHighVisibilityCallNotification(
+    state: String,
+    redmiRinging: Boolean,
+    screenInteractive: Boolean,
+): Boolean = state == "ringing" && (redmiRinging || screenInteractive)
+
+/**
+ * Whether manually waking the Redmi screen during a live call should directly open [CallActivity].
+ */
+internal fun shouldLaunchCallOnScreenWake(
+    state: String,
+    callId: String?,
+    keyguardLocked: Boolean,
+    audioOnRedmi: Boolean,
+): Boolean {
+    if (!CallUiState.shouldAutoOpen(callId)) return false
+    return when (state) {
+        "ringing" -> keyguardLocked
+        "dialing", "connecting", "active", "holding" -> keyguardLocked || audioOnRedmi
+        else -> false
+    }
+}

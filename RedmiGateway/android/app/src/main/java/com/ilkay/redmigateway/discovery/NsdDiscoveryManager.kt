@@ -22,6 +22,8 @@ class NsdDiscoveryManager(private val context: Context) {
         private const val TAG = "NsdDiscoveryManager"
         const val SERVICE_TYPE = "_redmigateway._tcp"
         private const val DEBOUNCE_MS = 800L
+        /** Safety ceiling so MulticastLock never stays held if NSD callbacks never fire. */
+        internal const val MULTICAST_LOCK_TIMEOUT_MS = 5_000L
     }
 
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
@@ -41,6 +43,30 @@ class NsdDiscoveryManager(private val context: Context) {
     private val reRegisterRunnable = Runnable {
         reRegisterService()
     }
+    private val delayedRegisterRunnable = Runnable {
+        if (isRunning) {
+            registerService()
+        } else {
+            releaseMulticastLock()
+        }
+    }
+    private val multicastLockTimeout: Runnable = Runnable {
+        lockGuard.onTimeout()
+    }
+    private val lockGuard: MulticastLockGuard = MulticastLockGuard(
+        acquireLock = { acquirePlatformMulticastLock() },
+        releaseLock = { releasePlatformMulticastLock() },
+        scheduleTimeout = {
+            handler.removeCallbacks(multicastLockTimeout)
+            handler.postDelayed(multicastLockTimeout, MULTICAST_LOCK_TIMEOUT_MS)
+        },
+        cancelTimeout = {
+            handler.removeCallbacks(multicastLockTimeout)
+        },
+        onTimeoutRelease = {
+            Log.w(TAG, "Releasing Wi-Fi MulticastLock after ${MULTICAST_LOCK_TIMEOUT_MS}ms safety timeout")
+        },
+    )
 
     private val registrationListener = object : NsdManager.RegistrationListener {
         override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
@@ -92,7 +118,6 @@ class NsdDiscoveryManager(private val context: Context) {
         if (isRunning) return
         isRunning = true
 
-        acquireMulticastLock()
         registerNetworkCallback()
         registerService()
     }
@@ -108,6 +133,7 @@ class NsdDiscoveryManager(private val context: Context) {
         if (!isRunning) return
         isRunning = false
         handler.removeCallbacks(reRegisterRunnable)
+        handler.removeCallbacks(delayedRegisterRunnable)
         unregisterNetworkCallback()
         unregisterService()
         releaseMulticastLock()
@@ -115,6 +141,14 @@ class NsdDiscoveryManager(private val context: Context) {
     }
 
     private fun acquireMulticastLock() {
+        lockGuard.acquire()
+    }
+
+    private fun releaseMulticastLock() {
+        lockGuard.release()
+    }
+
+    private fun acquirePlatformMulticastLock() {
         try {
             if (multicastLock == null) {
                 // Critical for Xiaomi MIUI / HyperOS power management: non-ref-counted multicast lock
@@ -131,7 +165,7 @@ class NsdDiscoveryManager(private val context: Context) {
         }
     }
 
-    private fun releaseMulticastLock() {
+    private fun releasePlatformMulticastLock() {
         try {
             if (multicastLock?.isHeld == true) {
                 multicastLock?.release()
@@ -181,16 +215,14 @@ class NsdDiscoveryManager(private val context: Context) {
     private fun reRegisterService() {
         if (!isRunning) return
         Log.i(TAG, "Re-registering NSD service on port $activePort...")
-        acquireMulticastLock()
-        unregisterService()
-        // Allow brief interval for unregistration before registering anew
-        handler.postDelayed({
-            if (isRunning) {
-                registerService()
-            } else {
-                releaseMulticastLock()
-            }
-        }, 300L)
+        handler.removeCallbacks(delayedRegisterRunnable)
+        if (isRegistered || isRegistering) {
+            acquireMulticastLock()
+            unregisterService()
+        }
+        // Allow brief interval for unregistration before registering anew; registerService()
+        // acquires its own MulticastLock (and fresh 5s safety timeout) right before registering.
+        handler.postDelayed(delayedRegisterRunnable, 300L)
     }
 
     private fun registerService() {
@@ -199,6 +231,7 @@ class NsdDiscoveryManager(private val context: Context) {
             return
         }
         isRegistering = true
+        acquireMulticastLock()
 
         val deviceId = RedmiGatewayApp.getOpaqueDeviceId()
         val serviceInfo = NsdServiceInfo().apply {
@@ -236,5 +269,46 @@ class NsdDiscoveryManager(private val context: Context) {
         }
         isRegistered = false
         isRegistering = false
+    }
+}
+
+/**
+ * Tracks a non-reference-counted MulticastLock with a bounded safety timeout so a missing NSD
+ * callback never leaves the Wi-Fi multicast filter disabled indefinitely.
+ */
+internal class MulticastLockGuard(
+    private val acquireLock: () -> Unit,
+    private val releaseLock: () -> Unit,
+    private val scheduleTimeout: () -> Unit,
+    private val cancelTimeout: () -> Unit,
+    private val onTimeoutRelease: () -> Unit = {},
+) {
+    @Volatile var isHeld: Boolean = false
+        private set
+
+    @Synchronized
+    fun acquire() {
+        if (!isHeld) {
+            acquireLock()
+            isHeld = true
+        }
+        scheduleTimeout()
+    }
+
+    @Synchronized
+    fun release() {
+        cancelTimeout()
+        if (isHeld) {
+            isHeld = false
+            releaseLock()
+        }
+    }
+
+    @Synchronized
+    fun onTimeout() {
+        if (!isHeld) return
+        onTimeoutRelease()
+        isHeld = false
+        releaseLock()
     }
 }

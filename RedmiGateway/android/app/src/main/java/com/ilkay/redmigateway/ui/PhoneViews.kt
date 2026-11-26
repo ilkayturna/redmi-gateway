@@ -9,6 +9,7 @@ import android.graphics.Outline
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.text.TextUtils
 import android.util.LruCache
@@ -37,14 +38,19 @@ import java.util.Locale
 internal class PhoneViews(private val context: Context) {
     class Avatar(val root: FrameLayout, val image: ImageView, val initial: TextView)
 
+    class DrawerAction(val root: LinearLayout, val icon: ImageView, val label: TextView)
+
     class Row(
         val root: LinearLayout,
+        val header: LinearLayout,
         val avatar: Avatar,
         val title: TextView,
         val subtitleIcon: ImageView,
         val subtitle: TextView,
         val trailing: TextView,
-        val action: ImageButton
+        val action: ImageButton,
+        val drawer: LinearLayout,
+        val drawerActions: List<DrawerAction>,
     )
 
     /** Shared geometry, in dp. Every screen uses these instead of ad-hoc numbers. */
@@ -152,15 +158,18 @@ internal class PhoneViews(private val context: Context) {
 
     fun row(): Row {
         val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = AbsListView.LayoutParams(-1, -2)
+        }
+        val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(Metrics.ROW_MIN_HEIGHT)
             setPadding(dp(Metrics.GUTTER), dp(10), dp(8), dp(10))
             background = selectable()
-            layoutParams = AbsListView.LayoutParams(-1, -2)
         }
         val avatar = avatar()
-        root.addView(avatar.root, LinearLayout.LayoutParams(dp(Metrics.AVATAR_SIZE), dp(Metrics.AVATAR_SIZE)))
+        header.addView(avatar.root, LinearLayout.LayoutParams(dp(Metrics.AVATAR_SIZE), dp(Metrics.AVATAR_SIZE)))
 
         val texts = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -207,7 +216,7 @@ internal class PhoneViews(private val context: Context) {
         }
         line.addView(subtitle, LinearLayout.LayoutParams(0, -2, 1f))
         texts.addView(line, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
-        root.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
 
         val action = ImageButton(context).apply {
             background = selectable(borderless = true)
@@ -215,8 +224,70 @@ internal class PhoneViews(private val context: Context) {
             isFocusable = false
             visibility = View.GONE
         }
-        root.addView(action, LinearLayout.LayoutParams(dp(Metrics.TOUCH_TARGET), dp(Metrics.TOUCH_TARGET)))
-        return Row(root, avatar, title, icon, subtitle, trailing, action)
+        header.addView(action, LinearLayout.LayoutParams(dp(Metrics.TOUCH_TARGET), dp(Metrics.TOUCH_TARGET)))
+        root.addView(header, LinearLayout.LayoutParams(-1, -2))
+
+        // Samsung-style inline expandable action drawer: hidden until the user taps the row.
+        val drawer = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(color(R.color.pb_surface_variant))
+                setStroke(dp(1), color(R.color.pb_divider))
+            }
+        }
+        val drawerActions = List(4) {
+            val cell = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                minimumHeight = dp(52)
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+                background = selectable(borderless = false)
+                isClickable = true
+                isFocusable = false
+            }
+            val cellIcon = ImageView(context).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            val cellLabel = TextView(context).apply {
+                textSize = 12f
+                typeface = medium
+                includeFontPadding = false
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                gravity = Gravity.CENTER
+            }
+            cell.addView(cellIcon, LinearLayout.LayoutParams(dp(20), dp(20)))
+            cell.addView(cellLabel, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(4) })
+            drawer.addView(cell, LinearLayout.LayoutParams(0, -2, 1f))
+            DrawerAction(cell, cellIcon, cellLabel)
+        }
+        root.addView(drawer, LinearLayout.LayoutParams(-1, -2).apply {
+            setMargins(dp(Metrics.GUTTER), 0, dp(Metrics.GUTTER), dp(8))
+        })
+
+        return Row(root, header, avatar, title, icon, subtitle, trailing, action, drawer, drawerActions)
+    }
+
+    fun bindDrawerAction(
+        slot: DrawerAction,
+        iconRes: Int,
+        label: String,
+        tintColorRes: Int,
+        contentDescriptionText: String = label,
+        onClick: () -> Unit,
+    ) {
+        val tint = color(tintColorRes)
+        slot.icon.setImageResource(iconRes)
+        slot.icon.imageTintList = ColorStateList.valueOf(tint)
+        slot.label.text = label
+        slot.label.setTextColor(tint)
+        slot.root.contentDescription = contentDescriptionText
+        slot.root.visibility = View.VISIBLE
+        slot.root.setOnClickListener { onClick() }
     }
 
     /** Section header (day or initial letter). */

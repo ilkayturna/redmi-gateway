@@ -2,6 +2,9 @@ package com.ilkay.redmigateway.ui
 
 import android.Manifest
 import android.app.role.RoleManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentProviderOperation
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -34,6 +37,7 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -44,16 +48,20 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.floatingactionbutton.FloatingActionButton
 import com.ilkay.redmigateway.R
 import com.ilkay.redmigateway.databinding.ActivityPhoneBinding
 import com.ilkay.redmigateway.journal.CallJournal
 import com.ilkay.redmigateway.server.ContactResolver
+import com.ilkay.redmigateway.server.MergedContactRow
+import com.ilkay.redmigateway.server.mergeContactRows
 import com.ilkay.redmigateway.service.GatewayService
 import com.ilkay.redmigateway.service.IPhoneReachability
 import com.ilkay.redmigateway.sms.SmsSender
 import com.ilkay.redmigateway.telecom.CallManager
+import com.ilkay.redmigateway.telecom.CallUiState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -64,7 +72,13 @@ import java.util.TimeZone
  * state on top. Gateway settings and diagnostics sit behind the gear.
  */
 class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
-    private data class Person(val name: String, val number: String, val label: String, val photo: String?)
+    private data class Person(
+        val name: String,
+        val number: String,
+        val label: String,
+        val photo: String?,
+        val rawContactId: Long? = null,
+    )
     private data class Recent(val number: String, val type: Int, val time: Long, val seconds: Long, val carrier: String?)
     private data class Message(val address: String, val body: String, val time: Long, val sent: Boolean, val failed: Boolean)
     private data class Header(val text: String)
@@ -107,6 +121,11 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
     /** Rebinds the visible list after new data without rebuilding it (keeps scroll, focus, keyboard). */
     private var contentUpdater: (() -> Unit)? = null
     private var keypadMatch: TextView? = null
+    private var keypadSaveChip: TextView? = null
+    private var expandedRecentKey: String? = null
+    private var expandedContactKey: String? = null
+    private var navigatingInternally = false
+    private var isResumedNow = false
 
     private val permissions = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -133,6 +152,7 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         }
     }
     private val reachabilityListener: () -> Unit = { updateStatus() }
+    private val contactsChangedListener: () -> Unit = { handler.post { refreshPhoneData() } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -174,7 +194,11 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         binding.openCurrentCall.setOnClickListener { openCurrentCall() }
 
         render()
-        if (isCallLive()) binding.root.post { if (isCallLive()) openCurrentCall() }
+        if (isCallLive() && CallUiState.shouldAutoOpen(CallManager.currentCallId)) {
+            binding.root.post {
+                if (isCallLive() && CallUiState.shouldAutoOpen(CallManager.currentCallId)) openCurrentCall()
+            }
+        }
         requestPermissionsIfNeeded()
         if (!GatewayService.isRunning) startBridge()
     }
@@ -188,6 +212,7 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
             openThread = null
             selectTab(Tab.KEYPAD, syncNav = true)
         } else if (isCallLive()) {
+            CallUiState.clearMinimized()
             binding.root.post { if (isCallLive()) openCurrentCall() }
         }
     }
@@ -196,6 +221,7 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         super.onStart()
         CallManager.addListener(this)
         IPhoneReachability.addListener(reachabilityListener)
+        ContactResolver.addContactsChangedListener(contactsChangedListener)
         for (uri in listOf(CallLog.Calls.CONTENT_URI, Telephony.Sms.CONTENT_URI, ContactsContract.Contacts.CONTENT_URI)) {
             runCatching { contentResolver.registerContentObserver(uri, true, dataObserver) }
         }
@@ -203,18 +229,32 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
 
     override fun onResume() {
         super.onResume()
+        isResumedNow = true
+        navigatingInternally = false
         if (has(Manifest.permission.WRITE_CONTACTS)) {
             ContactResolver.syncToSystemContacts(this)
         }
         renderChrome()
         refreshPhoneData()
+        if (isCallLive() && CallUiState.shouldAutoOpen(CallManager.currentCallId)) {
+            openCurrentCall()
+        }
+    }
+
+    override fun onPause() {
+        isResumedNow = false
+        super.onPause()
     }
 
     override fun onStop() {
         CallManager.removeListener(this)
         IPhoneReachability.removeListener(reachabilityListener)
+        ContactResolver.removeContactsChangedListener(contactsChangedListener)
         runCatching { contentResolver.unregisterContentObserver(dataObserver) }
         handler.removeCallbacks(reload)
+        if (!navigatingInternally && !isChangingConfigurations) {
+            CallUiState.clearMinimized()
+        }
         super.onStop()
     }
 
@@ -224,6 +264,8 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
     private fun selectTab(next: Tab, syncNav: Boolean = false) {
         tab = next
         openThread = null
+        expandedRecentKey = null
+        expandedContactKey = null
         prefs.edit().putString("tab", next.name).apply()
         if (syncNav && binding.phoneNav.selectedItemId != next.itemId) {
             suppressNav = true
@@ -281,7 +323,7 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
     }
 
     private fun readContacts(): List<Person> {
-        val rows = ArrayList<Person>()
+        val systemRows = ArrayList<MergedContactRow>()
         if (has(Manifest.permission.READ_CONTACTS)) {
             runCatching {
                 contentResolver.query(
@@ -291,7 +333,8 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
                         ContactsContract.CommonDataKinds.Phone.NUMBER,
                         ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI,
                         ContactsContract.CommonDataKinds.Phone.TYPE,
-                        ContactsContract.CommonDataKinds.Phone.LABEL
+                        ContactsContract.CommonDataKinds.Phone.LABEL,
+                        ContactsContract.CommonDataKinds.Phone.RAW_CONTACT_ID,
                     ), null, null, ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " COLLATE LOCALIZED ASC"
                 )?.use { cursor ->
                     while (cursor.moveToNext()) {
@@ -299,20 +342,25 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
                         val label = ContactsContract.CommonDataKinds.Phone.getTypeLabel(
                             resources, cursor.getInt(3), cursor.getString(4)
                         ).toString()
-                        rows.add(Person(cursor.getString(0) ?: number, number, label, cursor.getString(2)))
+                        systemRows.add(
+                            MergedContactRow(
+                                name = cursor.getString(0) ?: number,
+                                number = number,
+                                label = label,
+                                photo = cursor.getString(2),
+                                rawContactId = cursor.getLong(5),
+                            )
+                        )
                     }
                 }
             }
         }
-        val existingKeys = rows.map { numberKey(it.number) }.toHashSet()
-        for (seed in ContactResolver.getSeedContacts()) {
-            for (num in seed.numbers) {
-                if (existingKeys.add(numberKey(num))) {
-                    rows.add(Person(seed.name, num, "Rehber", null))
-                }
-            }
-        }
-        return rows.distinctBy { numberKey(it.number) + "|" + it.name }
+        return mergeContactRows(
+            system = systemRows,
+            synced = ContactResolver.getSyncedContacts(),
+            seed = ContactResolver.getSeedContacts(),
+            keyOf = ::numberKey,
+        ).map { Person(it.name, it.number, it.label, it.photo, it.rawContactId) }
             .sortedBy { it.name.lowercase(turkish) }
     }
 
@@ -496,6 +544,7 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
 
     private fun openCurrentCall() {
         if (!isCallLive()) return
+        navigatingInternally = true
         startActivity(Intent(this, CallActivity::class.java).addFlags(
             Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
         ))
@@ -518,6 +567,7 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
     private fun renderContent() {
         contentUpdater = null
         keypadMatch = null
+        keypadSaveChip = null
         binding.phoneContent.removeAllViews()
         val conversation = openThread
         when {
@@ -638,7 +688,10 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
             return showEmpty(R.drawable.ic_pb_history, "Arama geçmişi için izin gerekli.", "İzin ver") { requestPermissionsIfNeeded() }
         }
         if (recents.isEmpty()) return showEmpty(R.drawable.ic_pb_history, if (loaded) "Henüz arama yok." else "")
-        val adapter = RowAdapter(recentItems()) { row, item -> bindRecent(row, item as RecentEntry) }
+        lateinit var adapter: RowAdapter
+        adapter = RowAdapter(recentItems()) { row, item ->
+            bindRecent(row, item as RecentEntry) { adapter.notifyDataSetChanged() }
+        }
         val list = listView()
         list.adapter = adapter
         binding.phoneContent.addView(list)
@@ -648,12 +701,18 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         }
     }
 
-    private fun bindRecent(row: PhoneViews.Row, entry: RecentEntry) {
+    private fun recentExpandKey(entry: RecentEntry): String = "${entry.call.time}|${numberKey(entry.call.number)}"
+
+    private fun bindRecent(row: PhoneViews.Row, entry: RecentEntry, onToggle: () -> Unit) {
         val call = entry.call
         val hidden = isHidden(call.number)
         val person = if (hidden) null else contactFor(call.number)
         val name = nameFor(call.number)
         val kind = kind(call.type)
+        val key = recentExpandKey(entry)
+        val canExpand = !hidden && dialable(call.number)
+        val expanded = canExpand && expandedRecentKey == key
+
         row.title.text = if (entry.count > 1) "$name (${entry.count})" else name
         row.title.setTextColor(views.color(if (kind == Kind.MISSED) R.color.status_bad else R.color.text_primary))
         views.bindAvatar(row.avatar, person?.name, person?.photo)
@@ -670,16 +729,7 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
                 else -> R.color.text_secondary
             }
         ))
-        val parts = mutableListOf(when (call.type) {
-            CallLog.Calls.INCOMING_TYPE -> "Gelen"
-            CallLog.Calls.OUTGOING_TYPE -> "Giden"
-            CallLog.Calls.MISSED_TYPE -> "Cevapsız"
-            CallLog.Calls.REJECTED_TYPE -> "Reddedildi"
-            CallLog.Calls.BLOCKED_TYPE -> "Engellendi"
-            CallLog.Calls.ANSWERED_EXTERNALLY_TYPE -> "Başka cihazda"
-            CallLog.Calls.VOICEMAIL_TYPE -> "Sesli mesaj"
-            else -> "Arama"
-        })
+        val parts = mutableListOf(callTypeLabel(call.type))
         if (call.seconds > 0 && kind != Kind.MISSED) parts.add(duration(call.seconds))
         when (call.carrier) {
             "iphone" -> parts.add("iPhone'da")
@@ -688,18 +738,67 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         row.subtitle.text = parts.joinToString(" · ")
         row.trailing.visibility = View.VISIBLE
         row.trailing.text = timeLabel(call.time)
-        if (!hidden && dialable(call.number)) {
+
+        if (canExpand) {
             row.action.visibility = View.VISIBLE
-            row.action.setImageResource(R.drawable.ic_pb_message)
-            row.action.contentDescription = "$name kişisine mesaj yaz"
-            row.action.setOnClickListener { openConversation(call.number) }
-            row.root.setOnClickListener { callNumber(call.number) }
+            row.action.setImageResource(R.drawable.ic_pb_info)
+            row.action.contentDescription = "$name ayrıntıları"
+            row.action.setOnClickListener { showContactDetailSheet(call.number, person) }
+            row.header.setOnClickListener {
+                expandedRecentKey = if (expandedRecentKey == key) null else key
+                onToggle()
+            }
+            row.header.isClickable = true
         } else {
             row.action.visibility = View.GONE
-            row.root.setOnClickListener(null)
-            row.root.isClickable = false
+            row.action.setOnClickListener(null)
+            row.header.setOnClickListener(null)
+            row.header.isClickable = false
         }
-        row.root.contentDescription = "$name, ${parts.joinToString(", ")}, ${timeLabel(call.time)}"
+
+        if (expanded) {
+            row.drawer.visibility = View.VISIBLE
+            views.bindDrawerAction(row.drawerActions[0], R.drawable.ic_pb_call, "Ara", R.color.pb_call_green, "$name ara") {
+                expandedRecentKey = null
+                onToggle()
+                callNumber(call.number)
+            }
+            views.bindDrawerAction(row.drawerActions[1], R.drawable.ic_pb_message, "Mesaj", R.color.accent, "$name kişisine mesaj yaz") {
+                expandedRecentKey = null
+                onToggle()
+                openConversation(call.number)
+            }
+            if (person == null) {
+                views.bindDrawerAction(row.drawerActions[2], R.drawable.ic_pb_person_add, "Kaydet", R.color.text_primary, "Kişilere kaydet") {
+                    expandedRecentKey = null
+                    onToggle()
+                    showSaveContactDialog(call.number)
+                }
+            } else {
+                views.bindDrawerAction(row.drawerActions[2], R.drawable.ic_pb_person, "Kişi", R.color.text_primary, "$name kişi ayrıntıları") {
+                    expandedRecentKey = null
+                    onToggle()
+                    showContactDetailSheet(call.number, person)
+                }
+            }
+            views.bindDrawerAction(row.drawerActions[3], R.drawable.ic_pb_copy, "Kopyala", R.color.text_secondary, "Numarayı kopyala") {
+                copyNumber(call.number)
+            }
+        } else {
+            row.drawer.visibility = View.GONE
+        }
+        row.header.contentDescription = "$name, ${parts.joinToString(", ")}, ${timeLabel(call.time)}"
+    }
+
+    private fun callTypeLabel(type: Int): String = when (type) {
+        CallLog.Calls.INCOMING_TYPE -> "Gelen"
+        CallLog.Calls.OUTGOING_TYPE -> "Giden"
+        CallLog.Calls.MISSED_TYPE -> "Cevapsız"
+        CallLog.Calls.REJECTED_TYPE -> "Reddedildi"
+        CallLog.Calls.BLOCKED_TYPE -> "Engellendi"
+        CallLog.Calls.ANSWERED_EXTERNALLY_TYPE -> "Başka cihazda"
+        CallLog.Calls.VOICEMAIL_TYPE -> "Sesli mesaj"
+        else -> "Arama"
     }
 
     private fun duration(seconds: Long): String = when {
@@ -736,6 +835,7 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         if (!has(Manifest.permission.READ_CONTACTS) && contacts.isEmpty()) {
             return showEmpty(R.drawable.ic_pb_person, "Kişiler için izin gerekli.", "İzin ver") { requestPermissionsIfNeeded() }
         }
+        val frame = FrameLayout(this)
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val search = EditText(this).apply {
             background = ContextCompat.getDrawable(this@PhoneActivity, R.drawable.pb_field)
@@ -763,7 +863,10 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
             setPadding(views.dp(24), views.dp(40), views.dp(24), 0)
         }
         column.addView(empty, LinearLayout.LayoutParams(-1, -2))
-        val adapter = RowAdapter(contactItems()) { row, item -> bindContact(row, item as Person) }
+        lateinit var adapter: RowAdapter
+        adapter = RowAdapter(contactItems()) { row, item ->
+            bindContact(row, item as Person) { adapter.notifyDataSetChanged() }
+        }
         val list = listView()
         list.adapter = adapter
         column.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -782,30 +885,79 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
                 contactQuery = s?.toString().orEmpty()
+                expandedContactKey = null
                 update()
             }
         })
         update()
-        binding.phoneContent.addView(column)
+        frame.addView(column, FrameLayout.LayoutParams(-1, -1))
+        frame.addView(FloatingActionButton(this).apply {
+            setImageResource(R.drawable.ic_pb_add)
+            backgroundTintList = ColorStateList.valueOf(views.color(R.color.accent))
+            imageTintList = ColorStateList.valueOf(views.color(R.color.pb_on_accent))
+            contentDescription = "Yeni kişi ekle"
+            setOnClickListener { showSaveContactDialog("") }
+        }, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
+            setMargins(0, 0, views.dp(16), views.dp(16))
+        })
+        binding.phoneContent.addView(frame, FrameLayout.LayoutParams(-1, -1))
         contentUpdater = { update() }
     }
 
-    private fun bindContact(row: PhoneViews.Row, person: Person) {
+    private fun contactExpandKey(person: Person): String = "${numberKey(person.number)}|${person.name}"
+
+    private fun bindContact(row: PhoneViews.Row, person: Person, onToggle: () -> Unit) {
+        val key = contactExpandKey(person)
+        val canDial = dialable(person.number)
+        val expanded = canDial && expandedContactKey == key
+
         row.title.text = person.name
         row.title.setTextColor(views.color(R.color.text_primary))
         views.bindAvatar(row.avatar, person.name, person.photo)
         row.subtitleIcon.visibility = View.GONE
         row.subtitle.text = listOf(person.label, formatNumber(person.number)).filter { it.isNotBlank() }.joinToString(" · ")
         row.trailing.visibility = View.GONE
-        row.root.setOnClickListener { callNumber(person.number) }
-        row.root.contentDescription = "${person.name}, ${row.subtitle.text}. Aramak için dokun."
-        if (dialable(person.number)) {
+        row.header.contentDescription = "${person.name}, ${row.subtitle.text}. Seçenekler için dokun."
+
+        if (canDial) {
+            row.header.setOnClickListener {
+                expandedContactKey = if (expandedContactKey == key) null else key
+                onToggle()
+            }
+            row.header.isClickable = true
             row.action.visibility = View.VISIBLE
-            row.action.setImageResource(R.drawable.ic_pb_message)
-            row.action.contentDescription = "${person.name} kişisine mesaj yaz"
-            row.action.setOnClickListener { openConversation(person.number) }
+            row.action.setImageResource(R.drawable.ic_pb_info)
+            row.action.contentDescription = "${person.name} ayrıntıları"
+            row.action.setOnClickListener { showContactDetailSheet(person.number, person) }
         } else {
+            row.header.setOnClickListener(null)
+            row.header.isClickable = false
             row.action.visibility = View.GONE
+            row.action.setOnClickListener(null)
+        }
+
+        if (expanded) {
+            row.drawer.visibility = View.VISIBLE
+            views.bindDrawerAction(row.drawerActions[0], R.drawable.ic_pb_call, "Ara", R.color.pb_call_green, "${person.name} ara") {
+                expandedContactKey = null
+                onToggle()
+                callNumber(person.number)
+            }
+            views.bindDrawerAction(row.drawerActions[1], R.drawable.ic_pb_message, "Mesaj", R.color.accent, "${person.name} kişisine mesaj yaz") {
+                expandedContactKey = null
+                onToggle()
+                openConversation(person.number)
+            }
+            views.bindDrawerAction(row.drawerActions[2], R.drawable.ic_pb_person, "Düzenle", R.color.text_primary, "${person.name} kişisini düzenle") {
+                expandedContactKey = null
+                onToggle()
+                showSaveContactDialog(person.number, person.name, person.rawContactId)
+            }
+            views.bindDrawerAction(row.drawerActions[3], R.drawable.ic_pb_copy, "Kopyala", R.color.text_secondary, "Numarayı kopyala") {
+                copyNumber(person.number)
+            }
+        } else {
+            row.drawer.visibility = View.GONE
         }
     }
 
@@ -854,6 +1006,10 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         }, FrameLayout.LayoutParams(views.dp(56), views.dp(2), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         column.addView(numberField, LinearLayout.LayoutParams(-1, views.dp(72)))
 
+        val matchBand = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
         val match = TextView(this).apply {
             textSize = 15f
             includeFontPadding = false
@@ -862,8 +1018,32 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
             minHeight = views.dp(40)
             background = views.selectable()
         }
-        column.addView(match, LinearLayout.LayoutParams(-2, -2).apply { topMargin = views.dp(2) })
+        val saveChip = TextView(this).apply {
+            text = "Kişilere kaydet"
+            textSize = 13f
+            typeface = views.mediumTypeface()
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+            setTextColor(views.color(R.color.accent))
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_pb_person_add, 0, 0, 0)
+            compoundDrawablePadding = views.dp(6)
+            androidx.core.widget.TextViewCompat.setCompoundDrawableTintList(
+                this, ColorStateList.valueOf(views.color(R.color.accent))
+            )
+            setPadding(views.dp(12), views.dp(8), views.dp(12), views.dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = views.dp(20).toFloat()
+                setColor(views.color(R.color.pb_surface_variant))
+                setStroke(views.dp(1), views.color(R.color.pb_divider))
+            }
+            visibility = View.GONE
+            contentDescription = "Numarayı kişilere kaydet"
+        }
+        matchBand.addView(match, LinearLayout.LayoutParams(-2, -2))
+        matchBand.addView(saveChip, LinearLayout.LayoutParams(-2, -2).apply { marginStart = views.dp(10) })
+        column.addView(matchBand, LinearLayout.LayoutParams(-1, -2).apply { topMargin = views.dp(2) })
         keypadMatch = match
+        keypadSaveChip = saveChip
 
         fun insert(text: String) {
             val start = number.selectionStart.coerceAtLeast(0)
@@ -1049,11 +1229,13 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         } else null
         when {
             exact != null -> {
+                match.visibility = View.VISIBLE
                 match.text = exact.name
                 match.setOnClickListener(null)
                 match.isClickable = false
             }
             partial != null -> {
+                match.visibility = View.VISIBLE
                 match.text = "${partial.name} · ${formatNumber(partial.number)}"
                 match.contentDescription = "${partial.name} numarasını kullan"
                 match.setOnClickListener {
@@ -1063,8 +1245,19 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
             }
             else -> {
                 match.text = ""
+                match.visibility = View.GONE
                 match.setOnClickListener(null)
                 match.isClickable = false
+            }
+        }
+        val chip = keypadSaveChip
+        if (chip != null) {
+            val showSave = exact == null && digits.length >= 3 && dialable(typed)
+            chip.visibility = visibleIf(showSave)
+            if (showSave) {
+                chip.setOnClickListener { showSaveContactDialog(typed.trim()) }
+            } else {
+                chip.setOnClickListener(null)
             }
         }
     }
@@ -1120,8 +1313,10 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         row.trailing.visibility = View.VISIBLE
         row.trailing.text = timeLabel(thread.latest.time)
         row.action.visibility = View.GONE
-        row.root.setOnClickListener { openConversation(thread.address) }
-        row.root.contentDescription = "$name, ${row.subtitle.text}, ${row.trailing.text}"
+        row.drawer.visibility = View.GONE
+        row.header.setOnClickListener { openConversation(thread.address) }
+        row.header.isClickable = true
+        row.header.contentDescription = "$name, ${row.subtitle.text}, ${row.trailing.text}"
     }
 
     private fun openConversation(address: String) {
@@ -1384,9 +1579,369 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         else -> SimpleDateFormat("d MMMM yyyy", turkish).format(Date(time))
     }
 
+    // ---- contact details, save/edit dialog, clipboard ----
+
+    private fun copyNumber(number: String) {
+        val clipboard = getSystemService(ClipboardManager::class.java) ?: return
+        clipboard.setPrimaryClip(ClipData.newPlainText("Telefon", number))
+        Toast.makeText(this, "Numara kopyalandı", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showContactDetailSheet(number: String, person: Person?) {
+        val currentPerson = person ?: contactFor(number)
+        val displayName = currentPerson?.name ?: formatNumber(number)
+        val formatted = formatNumber(number)
+        val dialog = BottomSheetDialog(this)
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(views.color(R.color.bg_card))
+            setPadding(views.dp(20), views.dp(12), views.dp(20), views.dp(24))
+        }
+        // Drag handle
+        container.addView(View(this).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = views.dp(2).toFloat()
+                setColor(views.color(R.color.pb_divider))
+            }
+        }, LinearLayout.LayoutParams(views.dp(36), views.dp(4)).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            bottomMargin = views.dp(16)
+        })
+
+        // Avatar + Name + Number + Saved pill
+        val avatar = views.avatar(64)
+        views.bindAvatar(avatar, currentPerson?.name, currentPerson?.photo)
+        container.addView(avatar.root, LinearLayout.LayoutParams(views.dp(64), views.dp(64)).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+        })
+        container.addView(TextView(this).apply {
+            text = displayName
+            textSize = 20f
+            typeface = views.mediumTypeface()
+            gravity = Gravity.CENTER
+            setTextColor(views.color(R.color.text_primary))
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = views.dp(12) })
+
+        container.addView(TextView(this).apply {
+            text = formatted
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(views.color(R.color.text_secondary))
+            background = views.selectable()
+            setPadding(views.dp(8), views.dp(4), views.dp(8), views.dp(4))
+            contentDescription = "$formatted kopyalamak için dokun"
+            setOnClickListener { copyNumber(number) }
+        }, LinearLayout.LayoutParams(-2, -2).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            topMargin = views.dp(2)
+        })
+
+        container.addView(TextView(this).apply {
+            text = if (currentPerson != null) "Kayıtlı kişi" else "Kayıtlı değil"
+            textSize = 12f
+            typeface = views.mediumTypeface()
+            setTextColor(views.color(if (currentPerson != null) R.color.status_good else R.color.text_secondary))
+            setPadding(views.dp(10), views.dp(4), views.dp(10), views.dp(4))
+            background = GradientDrawable().apply {
+                cornerRadius = views.dp(12).toFloat()
+                setColor(views.color(R.color.pb_surface_variant))
+            }
+        }, LinearLayout.LayoutParams(-2, -2).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            topMargin = views.dp(8)
+        })
+
+        // Primary actions: Ara (filled green) + Mesaj (accent)
+        val primaryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        primaryRow.addView(MaterialButton(this).apply {
+            text = "Ara"
+            isAllCaps = false
+            setIconResource(R.drawable.ic_pb_call)
+            iconTint = ColorStateList.valueOf(Color.WHITE)
+            setTextColor(Color.WHITE)
+            backgroundTintList = ColorStateList.valueOf(views.color(R.color.pb_call_green))
+            cornerRadius = views.dp(24)
+            minHeight = views.dp(48)
+            setOnClickListener {
+                dialog.dismiss()
+                callNumber(number)
+            }
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = views.dp(8) })
+        primaryRow.addView(MaterialButton(this).apply {
+            text = "Mesaj"
+            isAllCaps = false
+            setIconResource(R.drawable.ic_pb_message)
+            iconTint = ColorStateList.valueOf(views.color(R.color.pb_on_accent))
+            setTextColor(views.color(R.color.pb_on_accent))
+            backgroundTintList = ColorStateList.valueOf(views.color(R.color.accent))
+            cornerRadius = views.dp(24)
+            minHeight = views.dp(48)
+            setOnClickListener {
+                dialog.dismiss()
+                openConversation(number)
+            }
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = views.dp(8) })
+        container.addView(primaryRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = views.dp(16) })
+
+        // Secondary actions: Kişilere kaydet / Düzenle + Kopyala
+        val secondaryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        secondaryRow.addView(MaterialButton(this).apply {
+            text = if (currentPerson != null) "Düzenle" else "Kişilere kaydet"
+            isAllCaps = false
+            setIconResource(if (currentPerson != null) R.drawable.ic_pb_person else R.drawable.ic_pb_person_add)
+            iconTint = ColorStateList.valueOf(views.color(R.color.text_primary))
+            setTextColor(views.color(R.color.text_primary))
+            backgroundTintList = ColorStateList.valueOf(views.color(R.color.pb_surface_variant))
+            cornerRadius = views.dp(24)
+            minHeight = views.dp(48)
+            setOnClickListener {
+                dialog.dismiss()
+                showSaveContactDialog(number, currentPerson?.name, currentPerson?.rawContactId)
+            }
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = views.dp(8) })
+        secondaryRow.addView(MaterialButton(this).apply {
+            text = "Kopyala"
+            isAllCaps = false
+            setIconResource(R.drawable.ic_pb_copy)
+            iconTint = ColorStateList.valueOf(views.color(R.color.text_primary))
+            setTextColor(views.color(R.color.text_primary))
+            backgroundTintList = ColorStateList.valueOf(views.color(R.color.pb_surface_variant))
+            cornerRadius = views.dp(24)
+            minHeight = views.dp(48)
+            setOnClickListener { copyNumber(number) }
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = views.dp(8) })
+        container.addView(secondaryRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = views.dp(8) })
+
+        // Optional external Contacts app shortcut
+        container.addView(TextView(this).apply {
+            text = "Rehberde aç"
+            textSize = 13f
+            typeface = views.mediumTypeface()
+            gravity = Gravity.CENTER
+            setTextColor(views.color(R.color.accent))
+            background = views.selectable()
+            setPadding(views.dp(12), views.dp(10), views.dp(12), views.dp(10))
+            setOnClickListener {
+                dialog.dismiss()
+                openInSystemContacts(number, currentPerson?.name)
+            }
+        }, LinearLayout.LayoutParams(-2, -2).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            topMargin = views.dp(6)
+        })
+
+        // Call history for this number
+        val targetKey = numberKey(number)
+        val history = recents.filter { numberKey(it.number) == targetKey }
+        if (history.isNotEmpty()) {
+            container.addView(View(this).apply { setBackgroundColor(views.color(R.color.pb_divider)) },
+                LinearLayout.LayoutParams(-1, views.dp(1)).apply { topMargin = views.dp(8); bottomMargin = views.dp(12) })
+            container.addView(TextView(this).apply {
+                text = "ARAMA GEÇMİŞİ (${history.size})"
+                textSize = 12f
+                typeface = views.mediumTypeface()
+                letterSpacing = 0.06f
+                setTextColor(views.color(R.color.text_muted))
+            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = views.dp(8) })
+
+            val dateFmt = SimpleDateFormat("d MMM HH:mm", turkish)
+            for (call in history.take(25)) {
+                val callKind = kind(call.type)
+                val rowLine = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, views.dp(6), 0, views.dp(6))
+                }
+                val icon = ImageView(this).apply {
+                    setImageResource(when (callKind) {
+                        Kind.OUTGOING -> R.drawable.ic_pb_call_made
+                        Kind.MISSED -> R.drawable.ic_pb_call_missed
+                        else -> R.drawable.ic_pb_call_received
+                    })
+                    imageTintList = ColorStateList.valueOf(views.color(when (callKind) {
+                        Kind.MISSED -> R.color.status_bad
+                        Kind.INCOMING -> R.color.status_good
+                        else -> R.color.text_secondary
+                    }))
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
+                rowLine.addView(icon, LinearLayout.LayoutParams(views.dp(16), views.dp(16)).apply { marginEnd = views.dp(10) })
+                val details = mutableListOf(callTypeLabel(call.type))
+                if (call.seconds > 0 && callKind != Kind.MISSED) details.add(duration(call.seconds))
+                when (call.carrier) {
+                    "iphone" -> details.add("iPhone'da")
+                    "redmi" -> details.add("Redmi'de")
+                }
+                rowLine.addView(TextView(this).apply {
+                    text = details.joinToString(" · ")
+                    textSize = 14f
+                    setTextColor(views.color(if (callKind == Kind.MISSED) R.color.status_bad else R.color.text_primary))
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                rowLine.addView(TextView(this).apply {
+                    text = dateFmt.format(Date(call.time))
+                    textSize = 12f
+                    setTextColor(views.color(R.color.text_secondary))
+                }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = views.dp(8) })
+                container.addView(rowLine, LinearLayout.LayoutParams(-1, -2))
+            }
+        }
+
+        val scroll = ScrollView(this).apply { addView(container) }
+        dialog.setContentView(scroll)
+        dialog.show()
+    }
+
+    private fun openInSystemContacts(number: String, name: String?) {
+        val intent = Intent(ContactsContract.Intents.Insert.ACTION).apply {
+            type = ContactsContract.RawContacts.CONTENT_TYPE
+            putExtra(ContactsContract.Intents.Insert.PHONE, number)
+            if (!name.isNullOrBlank()) putExtra(ContactsContract.Intents.Insert.NAME, name)
+        }
+        runCatching {
+            navigatingInternally = true
+            startActivity(intent)
+        }.onFailure {
+            navigatingInternally = false
+            Toast.makeText(this, "Rehber uygulaması açılamadı", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showSaveContactDialog(number: String, existingName: String? = null, existingRawContactId: Long? = null) {
+        val isEdit = !existingName.isNullOrBlank()
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(views.dp(24), views.dp(12), views.dp(24), views.dp(4))
+        }
+        val nameInput = EditText(this).apply {
+            background = ContextCompat.getDrawable(this@PhoneActivity, R.drawable.pb_field)
+            hint = "Ad Soyad"
+            setSingleLine(true)
+            textSize = 16f
+            setTextColor(views.color(R.color.text_primary))
+            setHintTextColor(views.color(R.color.text_muted))
+            setPadding(views.dp(16), views.dp(12), views.dp(16), views.dp(12))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PERSON_NAME or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+            setText(existingName.orEmpty())
+            setSelection(text.length)
+        }
+        val phoneInput = EditText(this).apply {
+            background = ContextCompat.getDrawable(this@PhoneActivity, R.drawable.pb_field)
+            hint = "Telefon"
+            setSingleLine(true)
+            textSize = 16f
+            setTextColor(views.color(R.color.text_primary))
+            setHintTextColor(views.color(R.color.text_muted))
+            setPadding(views.dp(16), views.dp(12), views.dp(16), views.dp(12))
+            inputType = InputType.TYPE_CLASS_PHONE
+            setText(number)
+            setSelection(text.length)
+        }
+        column.addView(nameInput, LinearLayout.LayoutParams(-1, -2))
+        column.addView(phoneInput, LinearLayout.LayoutParams(-1, -2).apply { topMargin = views.dp(12) })
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (isEdit) "Kişiyi düzenle" else "Kişilere kaydet")
+            .setView(column)
+            .setNegativeButton("Vazgeç", null)
+            .setPositiveButton("Kaydet", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val cleanName = nameInput.text.toString().trim()
+                val cleanPhone = phoneInput.text.toString().trim()
+                if (cleanName.isBlank()) {
+                    Toast.makeText(this, "Ad Soyad boş olamaz", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                if (cleanPhone.isBlank()) {
+                    Toast.makeText(this, "Telefon numarası boş olamaz", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                saveContactNow(cleanName, cleanPhone, existingRawContactId, number)
+                dialog.dismiss()
+            }
+        }
+        dialog.show()
+        nameInput.requestFocus()
+    }
+
+    private fun saveContactNow(name: String, number: String, existingRawContactId: Long?, originalNumber: String) {
+        ContactResolver.saveLocalContact(this, name, number)
+        if (!has(Manifest.permission.WRITE_CONTACTS)) {
+            requestPermissionsIfNeeded()
+            refreshPhoneData()
+            Toast.makeText(this, "Kişi kaydedildi", Toast.LENGTH_SHORT).show()
+            return
+        }
+        kotlin.concurrent.thread(name = "save-contact") {
+            val ops = ArrayList<ContentProviderOperation>()
+            if (existingRawContactId != null && existingRawContactId > 0L) {
+                ops.add(
+                    ContentProviderOperation.newUpdate(ContactsContract.Data.CONTENT_URI)
+                        .withSelection(
+                            "${ContactsContract.Data.RAW_CONTACT_ID} = ? AND ${ContactsContract.Data.MIMETYPE} = ?",
+                            arrayOf(existingRawContactId.toString(), ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
+                        )
+                        .withValue(ContactsContract.CommonDataKinds.StructuredName.DISPLAY_NAME, name)
+                        .build()
+                )
+                if (originalNumber.isNotBlank() && originalNumber != number) {
+                    ops.add(
+                        ContentProviderOperation.newUpdate(ContactsContract.Data.CONTENT_URI)
+                            .withSelection(
+                                "${ContactsContract.Data.RAW_CONTACT_ID} = ? AND ${ContactsContract.Data.MIMETYPE} = ? AND ${ContactsContract.CommonDataKinds.Phone.NUMBER} = ?",
+                                arrayOf(existingRawContactId.toString(), ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE, originalNumber)
+                            )
+                            .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, number)
+                            .build()
+                    )
+                }
+            } else {
+                ops.add(
+                    ContentProviderOperation.newInsert(ContactsContract.RawContacts.CONTENT_URI)
+                        .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, null)
+                        .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, null)
+                        .build()
+                )
+                ops.add(
+                    ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                        .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                        .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
+                        .withValue(ContactsContract.CommonDataKinds.StructuredName.DISPLAY_NAME, name)
+                        .build()
+                )
+                ops.add(
+                    ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                        .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                        .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE)
+                        .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, number)
+                        .withValue(ContactsContract.CommonDataKinds.Phone.TYPE, ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE)
+                        .build()
+                )
+            }
+            runCatching { contentResolver.applyBatch(ContactsContract.AUTHORITY, ops) }
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    refreshPhoneData()
+                    Toast.makeText(this, "Kişi kaydedildi", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
     // ---- actions ----
 
-    private fun openSettings() = startActivity(Intent(this, MainActivity::class.java))
+    private fun openSettings() {
+        navigatingInternally = true
+        startActivity(Intent(this, MainActivity::class.java))
+    }
 
     private fun requestDialerRole() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
@@ -1412,7 +1967,12 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
     override fun onCallStateChanged(callId: String, state: String, number: String?) {
         runOnUiThread {
             updateCallCard()
-            if (state == "disconnected" || state == "idle") handler.postDelayed(reload, 1500)
+            if (state == "disconnected" || state == "idle") {
+                if (!isCallLive()) CallUiState.clearMinimized()
+                handler.postDelayed(reload, 1500)
+            } else if (isResumedNow && isCallLive() && CallUiState.shouldAutoOpen(callId)) {
+                openCurrentCall()
+            }
         }
     }
 

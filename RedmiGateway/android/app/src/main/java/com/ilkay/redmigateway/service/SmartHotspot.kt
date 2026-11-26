@@ -49,9 +49,11 @@ object SmartHotspot {
      */
     internal const val LOST_MS = 5_000L
     private const val TRY_MS = 30_000L
-    private const val SCAN_EVERY_MS = 60_000L
-    /** The iPhone is on the hotspot: the same search continues, just on a slower cadence. */
-    private const val CLIENT_SCAN_EVERY_MS = 90_000L
+    internal const val SCAN_STEP_1_MS = 60_000L
+    internal const val SCAN_STEP_2_MS = 120_000L
+    internal const val SCAN_STEP_3_MS = 180_000L
+    /** The iPhone is on the hotspot: the same search continues, just on a slower initial cadence. */
+    internal const val CLIENT_SCAN_STEP_1_MS = 90_000L
     private const val SCAN_MAX_AGE_MS = 90_000L
     private const val BACKOFF_MS = 10 * 60_000L
     private const val MIN_LEVEL_DBM = -75
@@ -69,6 +71,10 @@ object SmartHotspot {
     private var trying: String? = null
     private var tryDeadline = 0L
     private var lastScanAt = 0L
+    private var consecutiveScanMisses = 0
+    private var lastScanBssids: Set<String> = emptySet()
+    private var lastProcessedScanTimestamp = 0L
+    private var tickerRunning = false
     /** The last decision written to the diagnostics file, so repeats are not written again. */
     private var lastRecordedAction: HotspotAction? = null
     private val backoff = HashMap<String, Long>()
@@ -80,7 +86,7 @@ object SmartHotspot {
         get() = prefs.getBoolean(KEY_ENABLED, true)
         set(value) {
             prefs.edit().putBoolean(KEY_ENABLED, value).apply()
-            if (value) handler.post { evaluate() }
+            handler.post { evaluate() }
         }
 
     /** Wi-Fi networks the Redmi has joined; only these switch the hotspot off. */
@@ -126,14 +132,14 @@ object SmartHotspot {
             .build()
         runCatching { connectivity().registerNetworkCallback(request, callback) }
             .onFailure { Log.w(TAG, "Wi-Fi callback not registered: ${it.javaClass.simpleName}") }
-        handler.post(ticker)
+        handler.post { evaluate() }
         Log.i(TAG, "Started (enabled=${prefs.getBoolean(KEY_ENABLED, true)}, known=${knownNetworks.size})")
     }
 
     fun stop(appContext: Context? = null) {
         if (!started) return
         started = false
-        handler.removeCallbacks(ticker)
+        stopTicker()
         handler.removeCallbacks(startHotspotCheck)
         handler.removeCallbacks(stableCheck)
         val cm = (appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager) ?: connectivity()
@@ -145,6 +151,7 @@ object SmartHotspot {
         wifiSince = 0L
         lostSince = 0L
         lastScanAt = 0L
+        resetScanBackoff()
         Log.i(TAG, "Stopped")
     }
 
@@ -194,6 +201,8 @@ object SmartHotspot {
         handler.post {
             if (wifiNetwork == network) {
                 wifiNetwork = null
+                HotspotRestarter.resetBackoff()
+                resetScanBackoff()
                 Log.i(TAG, "Wi-Fi lost")
                 // The ticker alone would leave the iPhone without a network for up to
                 // CHECK_EVERY_MS after the link is gone. One extra pass exactly at the threshold
@@ -215,17 +224,51 @@ object SmartHotspot {
 
     private val ticker = object : Runnable {
         override fun run() {
+            tickerRunning = false
             evaluate()
-            handler.postDelayed(this, CHECK_EVERY_MS)
         }
     }
+
+    private fun startTicker() {
+        if (!started || tickerRunning) return
+        tickerRunning = true
+        handler.postDelayed(ticker, CHECK_EVERY_MS)
+    }
+
+    private fun stopTicker() {
+        handler.removeCallbacks(ticker)
+        tickerRunning = false
+    }
+
+    private fun syncTicker(enabledNow: Boolean, wifi: Boolean, hotspot: Boolean, tryingNow: Boolean) {
+        if (shouldRunHotspotTicker(enabledNow, wifi, hotspot, tryingNow)) {
+            startTicker()
+        } else {
+            stopTicker()
+        }
+    }
+
+    private fun resetScanBackoff() {
+        consecutiveScanMisses = 0
+        lastScanBssids = emptySet()
+        lastProcessedScanTimestamp = 0L
+    }
+
+    private fun isCallActiveNow(): Boolean = isInCallState(
+        callLive = CallManager.isCallLive(),
+        callState = CallManager.currentCallState,
+        waitingCallId = CallManager.waitingCallId,
+    )
 
     private fun evaluate() {
         if (!started) return
         val now = SystemClock.elapsedRealtime()
         val wifi = wifiNetwork != null
-        // A Wi-Fi connection makes the "turn Wi-Fi on" hint stale.
-        if (wifi) setWaitingNetwork(null)
+        // A Wi-Fi connection makes the "turn Wi-Fi on" hint stale and resets outdoor scan backoff.
+        if (wifi) {
+            setWaitingNetwork(null)
+            resetScanBackoff()
+        }
         if (wifi) {
             if (wifiSince == 0L) wifiSince = now
             lostSince = 0L
@@ -233,8 +276,10 @@ object SmartHotspot {
             wifiSince = 0L
             if (lostSince == 0L) lostSince = now
         }
-        if (!prefs.getBoolean(KEY_ENABLED, true)) {
+        val enabledNow = prefs.getBoolean(KEY_ENABLED, true)
+        if (!enabledNow) {
             trying = null
+            stopTicker()
             return
         }
         val hotspot = isHotspotOn()
@@ -256,13 +301,14 @@ object SmartHotspot {
                     HotspotRestarter.startIfNeeded(context)
                 }
             }
+            syncTicker(enabledNow = true, wifi = wifi, hotspot = hotspot, tryingNow = trying != null)
             return
         }
 
         // Turning the hotspot off would cut the iPhone's link mid-call, so that waits until the call
         // is over. Turning it on never hurts: the Wi-Fi is already gone, and the hotspot gives the
         // iPhone its way back to the call audio.
-        val inCall = CallManager.currentCallState !in setOf("idle", "disconnected")
+        val inCall = isCallActiveNow()
         val action = decideHotspotAction(
             enabled = true,
             wifi = wifi,
@@ -273,8 +319,9 @@ object SmartHotspot {
         )
         when (action) {
             HotspotAction.STOP_HOTSPOT -> {
-                recordDecision(action, "Known Wi-Fi in use; hotspot off to save mobile data")
-                stopHotspot()
+                if (stopHotspot()) {
+                    recordDecision(action, "Known Wi-Fi in use; hotspot off to save mobile data")
+                }
             }
             HotspotAction.START_HOTSPOT -> {
                 recordDecision(action, "No Wi-Fi; hotspot on for the iPhone${if (inCall) " (during a call)" else ""}")
@@ -287,6 +334,7 @@ object SmartHotspot {
             }
             HotspotAction.NONE -> Unit
         }
+        syncTicker(enabledNow = true, wifi = wifi, hotspot = hotspot, tryingNow = trying != null)
     }
 
     /**
@@ -311,9 +359,8 @@ object SmartHotspot {
     private fun tryKnownNetwork(now: Long) {
         if (!started || !enabled) return
         val clientConnected = GatewayService.hasAuthenticatedClient()
-        val inCall = CallManager.currentCallState !in setOf("idle", "disconnected")
         // A running call is never interrupted: no scan, no hotspot change (data rule 3).
-        if (inCall) return
+        if (isCallActiveNow()) return
 
         val known = knownNetworks
         if (known.isEmpty()) return
@@ -327,12 +374,6 @@ object SmartHotspot {
         // available", and scan results come back with the saved networks in range - so the old
         // check hid every saved network exactly when the hotspot was the thing to switch off.
         if (!wifi.isWifiEnabled && !isHotspotOn()) return
-
-        // The iPhone being on the hotspot must not hide a saved network. This chip cannot serve the
-        // hotspot and scan at full rate, so the same search runs on a slower cadence while a client
-        // is connected: arriving home, the hotspot then closes and the iPhone joins that network
-        // instead of spending mobile data for the rest of the evening.
-        val scanEvery = if (clientConnected) CLIENT_SCAN_EVERY_MS else SCAN_EVERY_MS
 
         val fresh = now * 1000 - SCAN_MAX_AGE_MS * 1000
         val recent = runCatching { wifi.scanResults }.getOrDefault(emptyList())
@@ -348,6 +389,7 @@ object SmartHotspot {
             .maxByOrNull { it.second }?.first
 
         if (candidate != null) {
+            resetScanBackoff()
             // The hotspot runs with the station down. Whether Android brings the station back after
             // the hotspot stops follows the stored Wi-Fi toggle, and a plain app cannot flip that on
             // Android 10+ (WifiServiceImpl requires NETWORK_SETTINGS). Measured on this device: with
@@ -364,9 +406,13 @@ object SmartHotspot {
                 return
             }
             // A call that started while we were deciding keeps its link (data rule 3).
-            if (CallManager.currentCallState !in setOf("idle", "disconnected")) {
+            if (isCallActiveNow()) {
                 Log.i(TAG, "Known Wi-Fi $candidate in range; keeping the hotspot for the running call")
                 com.ilkay.redmigateway.journal.DiagnosticsLog.record(TAG, "Known Wi-Fi $candidate in range; keeping hotspot for the call")
+                return
+            }
+            if (!stopHotspot()) {
+                Log.i(TAG, "Known Wi-Fi $candidate in range; stopHotspot aborted (call active or error)")
                 return
             }
             Log.i(TAG, "Known Wi-Fi $candidate in range" +
@@ -374,7 +420,6 @@ object SmartHotspot {
             com.ilkay.redmigateway.journal.DiagnosticsLog.record(TAG, "Known Wi-Fi $candidate in range; hotspot off to join it")
             trying = candidate
             tryDeadline = now + TRY_MS
-            stopHotspot()
             // The iPhone has no network until the join succeeds or the hotspot returns, so the
             // deadline is checked on time and awake, not at the next tick after a sleep.
             stayAwakeFor(TRY_MS + 2_000L)
@@ -385,9 +430,24 @@ object SmartHotspot {
 
         // A fresh scan without the network means the person has left it; the "turn Wi-Fi on" hint
         // in the notification would otherwise stay until some Wi-Fi is joined again.
-        if (recent.isNotEmpty()) setWaitingNetwork(null)
+        if (recent.isNotEmpty()) {
+            setWaitingNetwork(null)
+            val latestTs = recent.maxOf { it.timestamp }
+            if (latestTs > lastProcessedScanTimestamp) {
+                lastProcessedScanTimestamp = latestTs
+                val currentBssids = recent.mapNotNull { it.BSSID?.takeIf(String::isNotBlank) }.toSet()
+                consecutiveScanMisses = nextScanMissCount(consecutiveScanMisses, lastScanBssids, currentBssids)
+                lastScanBssids = currentBssids
+            }
+        }
 
-        if (now - lastScanAt >= scanEvery) {
+        // Progressive scan backoff while stationary away from known SSIDs (60s -> 120s -> 180s,
+        // or 90s -> 120s -> 180s with iPhone connected), resetting when the surrounding APs change.
+        val scanEvery = scanIntervalMs(clientConnected, consecutiveScanMisses)
+        if (lastScanAt == 0L || now - lastScanAt >= scanEvery) {
+            if (lastScanAt > 0L && recent.isEmpty()) {
+                consecutiveScanMisses = (consecutiveScanMisses + 1).coerceAtMost(2)
+            }
             lastScanAt = now
             @Suppress("DEPRECATION")
             runCatching { wifi.startScan() }
@@ -410,16 +470,78 @@ object SmartHotspot {
         wifi.javaClass.getMethod("isWifiApEnabled").invoke(wifi) as Boolean
     }.getOrDefault(false)
 
-    private fun stopHotspot() {
-        runCatching {
+    private fun stopHotspot(): Boolean {
+        // Rule 3 tight guard: re-check immediately before invoking stopTethering so a call
+        // starting right after the earlier decision never loses its hotspot link.
+        if (isCallActiveNow()) {
+            Log.i(TAG, "Aborted stopHotspot: a call became active")
+            return false
+        }
+        return runCatching {
             val manager = context.getSystemService("tethering") ?: error("no tethering service")
-            manager.javaClass.getMethod("stopTethering", Int::class.javaPrimitiveType).invoke(manager, 0)
+            val method = manager.javaClass.getMethod("stopTethering", Int::class.javaPrimitiveType)
+            if (isCallActiveNow()) {
+                Log.i(TAG, "Aborted stopHotspot right before stopTethering: a call became active")
+                return false
+            }
+            method.invoke(manager, 0)
+            true
         }.onFailure { Log.w(TAG, "Could not stop the hotspot: ${it.javaClass.simpleName}") }
+            .getOrDefault(false)
     }
 }
 
 /** What the hotspot should do on this pass. */
 internal enum class HotspotAction { NONE, STOP_HOTSPOT, START_HOTSPOT, TRY_KNOWN_NETWORK }
+
+/**
+ * Whether the 20-second periodic ticker needs to keep running after an evaluation pass.
+ * When connected to validated Wi-Fi with the hotspot off (and not mid-handover),
+ * ConnectivityManager.NetworkCallback handles Wi-Fi loss, so periodic polling is stopped.
+ */
+internal fun shouldRunHotspotTicker(
+    enabled: Boolean,
+    wifi: Boolean,
+    hotspot: Boolean,
+    trying: Boolean,
+): Boolean = enabled && (!wifi || hotspot || trying)
+
+/**
+ * Progressive Wi-Fi scan cadence while outside on hotspot with no known SSID in range:
+ * 60s -> 120s -> 180s (or 90s -> 120s -> 180s when the iPhone is connected to the hotspot).
+ */
+internal fun scanIntervalMs(clientConnected: Boolean, consecutiveMisses: Int): Long = when {
+    consecutiveMisses <= 0 -> if (clientConnected) SmartHotspot.CLIENT_SCAN_STEP_1_MS else SmartHotspot.SCAN_STEP_1_MS
+    consecutiveMisses == 1 -> SmartHotspot.SCAN_STEP_2_MS
+    else -> SmartHotspot.SCAN_STEP_3_MS
+}
+
+/**
+ * Detects meaningful environment change (movement) between two Wi-Fi scans by comparing visible
+ * BSSIDs. When fewer than half of the union of BSSIDs overlap, the phone has moved.
+ */
+internal fun scanEnvironmentChanged(previousBssids: Set<String>, currentBssids: Set<String>): Boolean {
+    if (previousBssids.isEmpty() && currentBssids.isEmpty()) return false
+    if (previousBssids.isEmpty() || currentBssids.isEmpty()) return true
+    val overlap = previousBssids.intersect(currentBssids).size
+    val union = previousBssids.union(currentBssids).size
+    return overlap * 2 < union
+}
+
+/** Advances or resets the outdoor scan miss counter after a fresh scan with no known SSID. */
+internal fun nextScanMissCount(
+    currentMisses: Int,
+    previousBssids: Set<String>,
+    currentBssids: Set<String>,
+): Int = if (previousBssids.isNotEmpty() && scanEnvironmentChanged(previousBssids, currentBssids)) {
+    0
+} else {
+    (currentMisses + 1).coerceAtMost(2)
+}
+
+/** Combined active-call check used to guard Rule 3 immediately before stopping the hotspot. */
+internal fun isInCallState(callLive: Boolean, callState: String, waitingCallId: String?): Boolean =
+    callLive || callState !in setOf("idle", "disconnected") || waitingCallId != null
 
 /**
  * The hotspot rules, which are the ones the user asked to keep: a known network means the hotspot

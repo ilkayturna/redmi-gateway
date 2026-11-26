@@ -126,8 +126,13 @@ public final class GatewayConnection: ObservableObject {
     private var ignoredHosts = Set<String>()
     private var started = false
     private var reconnectAttempt = 0
+    /// True once the current reconnect cycle has had all attempts fail (or found no endpoints).
+    /// Cleared on a fresh reconnect or once a Redmi answers; lets the push ring watchdog distinguish
+    /// an unreachable Redmi from a connection still in flight.
+    private(set) var hasFailedConnectAttempt = false
     private var reconnectTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
+    private var pingUsingCallCadence = false
     private var syncCallsHasMore = false
     private var smsTimeouts: [String: Task<Void, Never>] = [:]
     /// Retried sends waiting for the next journal sync before they may go out again; see retrySms.
@@ -226,6 +231,7 @@ public final class GatewayConnection: ObservableObject {
             log("Moving the existing pairing to protocol 2")
         }
         if let pairing { history.bind(gatewayId: pairing.gatewayId) }
+        installContactsSyncObserver()
         discovery.start()
         BLECentralManager.shared.start()
         guard pairing != nil || pendingPairCode != nil else { return }
@@ -252,6 +258,10 @@ public final class GatewayConnection: ObservableObject {
     /// Forget this Redmi on both phones. History from it is removed from the iPhone.
     func unpair() {
         if state == .authenticated { send(["type": "unpair"]) }
+        if let gatewayId = pairing?.gatewayId { clearLastSyncedContactsDigest(for: gatewayId) }
+        contactsSyncDebounceTask?.cancel()
+        contactsSyncDebounceTask = nil
+        abortContactsSync()
         PairingKeychain.delete()
         UserDefaults.standard.removeObject(forKey: kLegacyToken)
         pairing = nil
@@ -323,6 +333,7 @@ public final class GatewayConnection: ObservableObject {
         guard state != .authenticated, webSocketTask == nil else { return }
         log("Reconnecting: \(reason)")
         reconnectAttempt = 0
+        hasFailedConnectAttempt = false
         connectToBestEndpoint()
     }
 
@@ -401,6 +412,7 @@ public final class GatewayConnection: ObservableObject {
         }
         state = .connecting
         if attempts.isEmpty {
+            hasFailedConnectAttempt = true
             if link != .pairing { link = .searching }
             scheduleReconnect()
             return
@@ -482,6 +494,7 @@ public final class GatewayConnection: ObservableObject {
             if webSocketTask === task { receive(on: task) }
         case .failure:
             guard attempts.isEmpty, webSocketTask == nil else { return }
+            hasFailedConnectAttempt = true
             state = .failed
             switch link {
             case .unpaired, .incompatible, .pairing: break
@@ -495,10 +508,13 @@ public final class GatewayConnection: ObservableObject {
         authenticatedAt = nil
         lastFrameAt = nil
         stopTelemetry()
+        abortContactsSync()
+        contactsSyncUnsupported = false
         for attempt in attempts { attempt.task.cancel(with: .goingAway, reason: nil) }
         attempts.removeAll()
         pingTask?.cancel()
         pingTask = nil
+        pingUsingCallCadence = false
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         webSocketTask = nil
         channel = nil
@@ -630,27 +646,58 @@ public final class GatewayConnection: ObservableObject {
         reconnectTask = nil
     }
 
+    private var isCallActiveForLink: Bool {
+        currentCall != nil || CallKitManager.shared.hasCalls
+    }
+
+    /// Keeps ping and telemetry timers matched to call activity:
+    /// 2 s ping / 5 s telemetry during a call; 15 s ping / 30 s fallback telemetry while idle.
+    func updateCallCadence() {
+        guard state == .authenticated else { return }
+        let callActive = isCallActiveForLink
+        if callActive, contactsSyncState != nil {
+            log("Contacts sync: aborted because a call started")
+            abortContactsSync()
+        }
+        let changed = callActive != pingUsingCallCadence || callActive != telemetryUsingCallCadence
+        if callActive != pingUsingCallCadence {
+            startPing()
+        }
+        updateTelemetryTimer()
+        if changed {
+            telemetryTick()
+            if !callActive { maybeSyncContacts(reason: "call ended") }
+        }
+    }
+
     private func startPing() {
         pingTask?.cancel()
+        let callCadence = isCallActiveForLink
+        pingUsingCallCadence = callCadence
+        let intervalNs: UInt64 = callCadence ? 2_000_000_000 : 15_000_000_000
         pingTask = Task { @MainActor [weak self] in
-            var idleSeconds = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard let self, let task = self.webSocketTask, self.state == .authenticated else { return }
-                if self.currentCall != nil || CallKitManager.shared.hasCalls {
+                try? await Task.sleep(nanoseconds: intervalNs)
+                guard let self, !Task.isCancelled, let task = self.webSocketTask,
+                      self.state == .authenticated else { return }
+                if self.isCallActiveForLink {
                     // In a call a dead socket costs the conversation; find it within seconds. The
                     // deadline is generous for a local link (pongs take tens of ms) so a slow
                     // moment never cuts working audio.
-                    idleSeconds = 0
                     self.probeLink(deadline: self.isRemoteLink ? 5 : 3, reason: "call")
-                    continue
-                }
-                idleSeconds += 2
-                guard idleSeconds >= 15 else { continue }
-                idleSeconds = 0
-                task.sendPing { error in
-                    guard error != nil else { return }
-                    Task { @MainActor in GatewayConnection.shared.handleDrop(task) }
+                    if !callCadence {
+                        self.startPing()
+                        return
+                    }
+                } else {
+                    if callCadence {
+                        self.startPing()
+                        return
+                    }
+                    task.sendPing { error in
+                        guard error != nil else { return }
+                        Task { @MainActor in GatewayConnection.shared.handleDrop(task) }
+                    }
                 }
             }
         }
@@ -703,8 +750,14 @@ public final class GatewayConnection: ObservableObject {
             if let response = decode(StateResponseMessage.self, data) { handleStateResponse(response) }
         case "ack":
             if let ack = decode(AckMessage.self, data) {
-                // Report parts have acks of their own; the call command watchdogs never see them.
-                if ack.action == "client_diag" { DiagnosticsOutbox.shared.handleAck(ack) } else { handleAck(ack) }
+                // Report parts and contact sync parts have acks of their own; call command watchdogs never see them.
+                if ack.action == "client_diag" {
+                    DiagnosticsOutbox.shared.handleAck(ack)
+                } else if ack.action == "contacts_sync" {
+                    handleContactsSyncAck(ack)
+                } else {
+                    handleAck(ack)
+                }
             }
         case "audio_ready":
             if let ready = decode(AudioReadyMessage.self, data) {
@@ -733,6 +786,7 @@ public final class GatewayConnection: ObservableObject {
                     resendRetriedSms()
                     transmitSmsAwaitingLink()
                     finishCatchUp()
+                    maybeSyncContacts(reason: "after sync")
                 }
             }
         case "call_log":
@@ -793,9 +847,12 @@ public final class GatewayConnection: ObservableObject {
                 if let code = error.code, code == "no_call" || code == "audio_busy" {
                     CallKitManager.shared.audioStartRefused(code: code)
                 }
-                // An older Redmi does not know the report type; the outbox waits for a newer one.
+                // An older Redmi does not know the report or contact-sync types; wait for a newer one.
                 if error.code == "unknown_command", error.command == "client_diag" {
                     DiagnosticsOutbox.shared.handleUnsupported()
+                }
+                if error.code == "unknown_command", error.command == "contacts_sync" {
+                    handleContactsSyncUnsupported()
                 }
             }
         case "health":
@@ -808,6 +865,7 @@ public final class GatewayConnection: ObservableObject {
     // MARK: - Handshake
 
     private func handleHello(_ hello: HelloMessage) {
+        hasFailedConnectAttempt = false
         state = .connected
         gatewayDevice = hello.device
         gatewayAppVersion = hello.appVersion
@@ -961,6 +1019,7 @@ public final class GatewayConnection: ObservableObject {
             switch result.code {
             case "not_paired", "bad_proof":
                 // The Redmi no longer has this iPhone's key (pairing removed there).
+                clearLastSyncedContactsDigest(for: pairing.gatewayId)
                 PairingKeychain.delete()
                 self.pairing = nil
                 CallWakeMonitor.shared.refresh()
@@ -997,6 +1056,7 @@ public final class GatewayConnection: ObservableObject {
         authenticatedAt = Date()
         link = .ready
         reconnectAttempt = 0
+        hasFailedConnectAttempt = false
         let defaults = UserDefaults.standard
         defaults.set(currentHost, forKey: kLastHost)
         defaults.set(currentPort, forKey: kLastPort)
@@ -1081,6 +1141,7 @@ public final class GatewayConnection: ObservableObject {
             if callState == .active { lastCallError = nil }
         }
         onCallEvent?(event)
+        updateCallCadence()
     }
 
     /// Every call the Redmi holds; it arrives just before the `call` event for the primary call.
@@ -1102,6 +1163,7 @@ public final class GatewayConnection: ObservableObject {
         callsMerging = merging
         callsPrimaryId = primary
         CallKitManager.shared.reconcile(with: list.items, primaryId: primary, merging: merging)
+        updateCallCadence()
     }
 
     private func handleStateResponse(_ response: StateResponseMessage) {
@@ -1114,6 +1176,7 @@ public final class GatewayConnection: ObservableObject {
             // A ring that came only from an Apple push is not the current call, so the line above
             // never reaches it.
             CallKitManager.shared.endRingingCallsWithoutRedmiCall(source: "state")
+            updateCallCadence()
         }
         // The state answers the get_state sent right after authentication, so this is the first
         // moment a kept decline or hang-up can be checked against the Redmi's real call.
@@ -1141,6 +1204,7 @@ public final class GatewayConnection: ObservableObject {
             }
             // Including a ring that came only from an Apple push and never became the current call.
             CallKitManager.shared.endRingingCallsWithoutRedmiCall(source: "Bluetooth")
+            updateCallCadence()
             return
         }
         if let wid = update.waitingCallId, !wid.isEmpty {
@@ -1770,6 +1834,7 @@ public final class GatewayConnection: ObservableObject {
         }
         CallKitManager.shared.handleWaitingCall(callId: message.callId ?? "", number: message.number,
                                                 ringing: message.state == "ringing")
+        updateCallCadence()
     }
 
     // MARK: - Away from home
@@ -1826,6 +1891,8 @@ public final class GatewayConnection: ObservableObject {
     /// Lines appended to the on-disk backlog since it was last rewritten; see trimTelemetryRing.
     private var clientLogBacklogLines = 0
     private var clientLogTimer: Timer?
+    private var clientLogFlushTask: Task<Void, Never>?
+    private var telemetryUsingCallCadence = false
     private var clientStatusTimer: Timer?
     private var lastClientLogSentAt = Date.distantPast
     private var telemetryObserversInstalled = false
@@ -1878,6 +1945,7 @@ public final class GatewayConnection: ObservableObject {
         TelemetryBacklog.append(lines)
         clientLogBacklogLines += lines.count
         trimTelemetryRing()
+        scheduleIdleTelemetryFlush()
     }
 
     /// Drops the oldest lines past the ring's limit; only lines the Redmi never got count as dropped.
@@ -1986,11 +2054,7 @@ public final class GatewayConnection: ObservableObject {
         // lines written while the socket was down, including a ring the Redmi never heard about.
         flushTelemetry(force: true)
         sendClientStatus()
-        if clientLogTimer == nil {
-            clientLogTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.telemetryTick() }
-            }
-        }
+        updateTelemetryTimer()
         if clientStatusTimer == nil {
             clientStatusTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in self?.sendClientStatus() }
@@ -2000,9 +2064,40 @@ public final class GatewayConnection: ObservableObject {
         DiagnosticsOutbox.shared.kick()
     }
 
-    /// Every 5 s while the socket is up: send waiting lines, report a change in calls, audio or
-    /// mute at once, keep the run marker current and move the report outbox along. Each step
-    /// compares before it acts, so a quiet tick sends and writes nothing.
+    /// Runs telemetry every 5 s during a call, and falls back to a 30 s coalesced timer while idle
+    /// so an idle authenticated socket does not wake the main actor every 5 s.
+    private func updateTelemetryTimer() {
+        guard state == .authenticated else { return }
+        let callActive = isCallActiveForLink
+        if clientLogTimer != nil, callActive == telemetryUsingCallCadence { return }
+        clientLogTimer?.invalidate()
+        telemetryUsingCallCadence = callActive
+        let interval: TimeInterval = callActive ? 5 : 30
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.telemetryTick() }
+        }
+        if !callActive { timer.tolerance = 3 }
+        clientLogTimer = timer
+        if callActive {
+            clientLogFlushTask?.cancel()
+            clientLogFlushTask = nil
+        }
+    }
+
+    /// Flushes newly logged lines shortly after they arrive while idle, without running a 5 s loop.
+    private func scheduleIdleTelemetryFlush() {
+        guard state == .authenticated, !isCallActiveForLink, clientLogFlushTask == nil else { return }
+        clientLogFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.clientLogFlushTask = nil
+            self.flushTelemetry()
+        }
+    }
+
+    /// Sends waiting lines, reports a change in calls, audio or mute, keeps the run marker current
+    /// and moves the report outbox along. Each step compares before it acts, so a quiet tick sends
+    /// and writes nothing.
     private func telemetryTick() {
         flushTelemetry()
         if callAudioSignature != lastStatusSignature { sendClientStatus() }
@@ -2013,6 +2108,9 @@ public final class GatewayConnection: ObservableObject {
     private func stopTelemetry() {
         clientLogTimer?.invalidate()
         clientLogTimer = nil
+        clientLogFlushTask?.cancel()
+        clientLogFlushTask = nil
+        telemetryUsingCallCadence = false
         clientStatusTimer?.invalidate()
         clientStatusTimer = nil
         DiagnosticsOutbox.shared.connectionClosed()
@@ -2193,6 +2291,215 @@ public final class GatewayConnection: ObservableObject {
         // Every authentication brings the current health again; the log keeps changes only.
         if previous?.summary != health.summary { log("Redmi health: \(health.summary)") }
         RedmiHealthAlert.evaluate(health)
+    }
+
+    // MARK: - Contact sync (iPhone -> Redmi)
+
+    private struct ContactsSyncState {
+        let syncId: String
+        let gatewayId: String
+        let digest: String
+        let chunks: [[[String: Any]]]
+        var part: Int
+    }
+
+    private var contactsSyncState: ContactsSyncState?
+    private var contactsSyncAckTask: Task<Void, Never>?
+    private var contactsSyncDebounceTask: Task<Void, Never>?
+    private var contactsSyncUnsupported = false
+    private var contactsSyncCancellable: AnyCancellable?
+    private static let contactsSyncMaxFrameBytes = 7_500
+    private static let contactsSyncMaxParts = 200
+    private static let contactsSyncAckTimeout: TimeInterval = 10
+
+    private func contactsDigestKey(gatewayId: String) -> String {
+        "contacts_sync_digest_\(gatewayId)"
+    }
+
+    private func lastSyncedContactsDigest(for gatewayId: String) -> String? {
+        UserDefaults.standard.string(forKey: contactsDigestKey(gatewayId: gatewayId))
+    }
+
+    private func setLastSyncedContactsDigest(_ digest: String, for gatewayId: String) {
+        UserDefaults.standard.set(digest, forKey: contactsDigestKey(gatewayId: gatewayId))
+    }
+
+    private func clearLastSyncedContactsDigest(for gatewayId: String) {
+        UserDefaults.standard.removeObject(forKey: contactsDigestKey(gatewayId: gatewayId))
+    }
+
+    private func installContactsSyncObserver() {
+        guard contactsSyncCancellable == nil else { return }
+        contactsSyncCancellable = PhoneContactDirectory.shared.$contacts
+            .dropFirst()
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.scheduleContactsSyncDebounce()
+                }
+            }
+    }
+
+    private func scheduleContactsSyncDebounce() {
+        contactsSyncDebounceTask?.cancel()
+        contactsSyncDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.contactsSyncDebounceTask = nil
+            self.maybeSyncContacts(reason: "contacts changed")
+        }
+    }
+
+    /// Mirrors the iPhone's contacts to the paired Redmi over the local encrypted link when the
+    /// directory digest changed. Never runs over a remote/VPN link or during an active call.
+    private func maybeSyncContacts(reason: String) {
+        guard state == .authenticated, !isRemoteLink, !isCallActiveForLink,
+              !contactsSyncUnsupported, let gatewayId = pairing?.gatewayId else { return }
+        let contacts = PhoneContactDirectory.shared.contacts
+        guard !contacts.isEmpty else { return }
+        let digest = Self.contactsDigest(for: contacts)
+        guard digest != lastSyncedContactsDigest(for: gatewayId) else { return }
+        if let active = contactsSyncState {
+            if active.digest == digest && active.gatewayId == gatewayId { return }
+            abortContactsSync()
+        }
+        var chunks = Self.buildContactSyncChunks(from: contacts)
+        guard !chunks.isEmpty else { return }
+        if chunks.count > Self.contactsSyncMaxParts {
+            log("Contacts sync: clamping \(chunks.count) parts to \(Self.contactsSyncMaxParts)")
+            chunks = Array(chunks.prefix(Self.contactsSyncMaxParts))
+        }
+        contactsSyncState = ContactsSyncState(
+            syncId: UUID().uuidString,
+            gatewayId: gatewayId,
+            digest: digest,
+            chunks: chunks,
+            part: 0
+        )
+        log("Contacts sync: starting (\(contacts.count) contacts, \(chunks.count) part(s), \(reason))")
+        sendCurrentContactsSyncPart()
+    }
+
+    private func sendCurrentContactsSyncPart() {
+        guard let current = contactsSyncState,
+              state == .authenticated, !isRemoteLink, !isCallActiveForLink,
+              current.part < current.chunks.count else {
+            abortContactsSync()
+            return
+        }
+        send([
+            "type": "contacts_sync",
+            "syncId": current.syncId,
+            "digest": current.digest,
+            "part": current.part,
+            "parts": current.chunks.count,
+            "items": current.chunks[current.part]
+        ])
+        let syncId = current.syncId
+        let part = current.part
+        contactsSyncAckTask?.cancel()
+        contactsSyncAckTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.contactsSyncAckTimeout * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            guard let active = self.contactsSyncState, active.syncId == syncId, active.part == part else { return }
+            self.log("Contacts sync: no ack for part \(part + 1)/\(active.chunks.count) within \(Int(Self.contactsSyncAckTimeout)) s; aborting")
+            self.abortContactsSync()
+        }
+    }
+
+    private func handleContactsSyncAck(_ ack: AckMessage) {
+        guard var current = contactsSyncState, contactsSyncAckTask != nil else { return }
+        let ackSyncId = ack.syncId ?? ack.id
+        guard ackSyncId == current.syncId, ack.part == current.part else {
+            log("Contacts sync: ignored ack for mismatched part")
+            return
+        }
+        contactsSyncAckTask?.cancel()
+        contactsSyncAckTask = nil
+        guard ack.success else {
+            log("Contacts sync: Redmi refused part \(current.part + 1)/\(current.chunks.count) (\(ack.error ?? "unknown"))")
+            abortContactsSync()
+            return
+        }
+        if current.part + 1 < current.chunks.count {
+            guard state == .authenticated, !isRemoteLink, !isCallActiveForLink else {
+                log("Contacts sync: paused after part \(current.part + 1)/\(current.chunks.count)")
+                abortContactsSync()
+                return
+            }
+            current.part += 1
+            contactsSyncState = current
+            sendCurrentContactsSyncPart()
+        } else {
+            contactsSyncState = nil
+            setLastSyncedContactsDigest(current.digest, for: current.gatewayId)
+            log("Contacts sync: delivered \(current.chunks.count) part(s) (digest=\(current.digest))")
+            maybeSyncContacts(reason: "updated during sync")
+        }
+    }
+
+    private func handleContactsSyncUnsupported() {
+        contactsSyncUnsupported = true
+        abortContactsSync()
+        log("Contacts sync: Redmi does not support contacts_sync (older build)")
+    }
+
+    private func abortContactsSync() {
+        contactsSyncAckTask?.cancel()
+        contactsSyncAckTask = nil
+        contactsSyncState = nil
+    }
+
+    /// Deterministic 16-hex SHA-256 digest of sorted `(name, normalizedNumbers)`.
+    private static func contactsDigest(for contacts: [PhoneContact]) -> String {
+        let rows: [String] = contacts.compactMap { contact in
+            let normalized = Array(Set(contact.numbers.map { PhoneIdentity.key($0) }.filter { !$0.isEmpty })).sorted()
+            guard !normalized.isEmpty else { return nil }
+            let name = contact.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "\(name)\t\(normalized.joined(separator: ","))"
+        }.sorted()
+        return BridgeCrypto.sha256Hex(Data(rows.joined(separator: "\n").utf8), prefixBytes: 8)
+    }
+
+    /// Splits contacts into JSON item arrays so each `contacts_sync` frame stays within 7,500 UTF-8 bytes.
+    private static func buildContactSyncChunks(from contacts: [PhoneContact]) -> [[[String: Any]]] {
+        let envelopeBudget = 160
+        let maxItemsBytes = contactsSyncMaxFrameBytes - envelopeBudget
+        var chunks: [[[String: Any]]] = []
+        var current: [[String: Any]] = []
+        var currentBytes = 0
+
+        for contact in contacts {
+            let cleanNumbers = contact.numbers
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            guard !cleanNumbers.isEmpty else { continue }
+            var item: [String: Any] = [
+                "id": contact.id,
+                "name": contact.name,
+                "numbers": cleanNumbers
+            ]
+            guard var encoded = try? JSONSerialization.data(withJSONObject: item) else { continue }
+            if encoded.count > maxItemsBytes {
+                item = [
+                    "id": String(contact.id.prefix(64)),
+                    "name": String(contact.name.prefix(120)),
+                    "numbers": Array(cleanNumbers.prefix(10)).map { String($0.prefix(32)) }
+                ]
+                guard let clamped = try? JSONSerialization.data(withJSONObject: item),
+                      clamped.count <= maxItemsBytes else { continue }
+                encoded = clamped
+            }
+            let itemBytes = encoded.count
+            if !current.isEmpty, currentBytes + itemBytes + 1 > maxItemsBytes {
+                chunks.append(current)
+                current = []
+                currentBytes = 0
+            }
+            current.append(item)
+            currentBytes += itemBytes + 1
+        }
+        if !current.isEmpty { chunks.append(current) }
+        return chunks
     }
 }
 

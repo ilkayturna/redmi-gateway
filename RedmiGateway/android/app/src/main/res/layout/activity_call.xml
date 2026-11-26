@@ -630,7 +630,7 @@
                             android:textSize="12sp" />
                     </LinearLayout>
 
-                    <!-- Col 6: Audio Route / Device Subtitle -->
+                    <!-- Col 6: Minimize call screen -->
                     <LinearLayout
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
@@ -642,7 +642,7 @@
                             android:id="@+id/moreButton"
                             android:layout_width="60dp"
                             android:layout_height="60dp"
-                            android:contentDescription="Ses yolunu hızlı değiştir"
+                            android:contentDescription="Arama ekranını küçült"
                             android:insetLeft="0dp"
                             android:insetTop="0dp"
                             android:insetRight="0dp"
@@ -651,7 +651,7 @@
                             app:backgroundTint="@color/call_glass_bg"
                             app:cornerRadius="30dp"
                             app:elevation="2dp"
-                            app:icon="@drawable/ic_pb_settings"
+                            app:icon="@drawable/ic_pb_minimize"
                             app:iconGravity="textStart"
                             app:iconPadding="0dp"
                             app:iconSize="26dp"
@@ -665,7 +665,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginTop="8dp"
                             android:importantForAccessibility="no"
-                            android:text="Ses Yolu"
+                            android:text="Küçült"
                             android:textColor="@color/call_text_slate"
                             android:textSize="12sp" />
                     </LinearLayout>

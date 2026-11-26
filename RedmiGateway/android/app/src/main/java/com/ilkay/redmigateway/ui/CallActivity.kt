@@ -9,6 +9,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -20,6 +21,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -31,6 +33,7 @@ import com.ilkay.redmigateway.databinding.ActivityCallBinding
 import com.ilkay.redmigateway.server.ContactResolver
 import com.ilkay.redmigateway.server.GatewayWebSocketServer
 import com.ilkay.redmigateway.telecom.CallManager
+import com.ilkay.redmigateway.telecom.CallUiState
 import com.ilkay.redmigateway.telecom.GatewayInCallService
 import com.ilkay.redmigateway.telecom.IncomingCallPresenter
 import com.ilkay.redmigateway.telecom.RedmiRinger
@@ -44,6 +47,10 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
     private companion object {
         /** Grace period before re-reading the audio route after a failed confirmation. */
         const val SPEAKER_RECHECK_MS = 1000L
+        /** Finite chunk per proximity wake lock acquire so it can never leak indefinitely. */
+        const val PROXIMITY_LOCK_CHUNK_MS = 10 * 60 * 1000L
+        /** Renew before the 10 min chunk expires on long handset calls. */
+        const val PROXIMITY_LOCK_RENEW_MS = 8 * 60 * 1000L
     }
 
     private lateinit var binding: ActivityCallBinding
@@ -51,10 +58,13 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
     private var sensorManager: SensorManager? = null
     private var proximitySensor: Sensor? = null
     private var proximityWakeLock: PowerManager.WakeLock? = null
+    private var isProximityNear = false
     private var isMuted = false
+    private var currentTrackedCallId: String? = null
     private var lastResolvedNumber: String? = null
     private var activeSinceMillis = 0L
     private val durationHandler = Handler(Looper.getMainLooper())
+    private val proximityRenew = Runnable { updateProximityLock() }
     private val durationTicker = object : Runnable {
         override fun run() {
             if (CallManager.currentCallState == "active" && activeSinceMillis > 0L) {
@@ -97,7 +107,7 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
             setShowWhenLocked(true)
             setTurnScreenOn(true)
         }
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        applyKeepScreenOn(CallAudioRelay.owner)
 
         // Edge-to-edge dark immersive system UI
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -123,6 +133,20 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
         setupActiveControls()
         setupDtmfKeypad()
         setupAudioTransfer()
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (binding.dtmfContainer.visibility == View.VISIBLE) {
+                    setKeypadVisible(false)
+                } else {
+                    minimizeCallScreen()
+                }
+            }
+        })
+    }
+
+    private fun minimizeCallScreen() {
+        CallUiState.markMinimized(CallManager.currentCallId)
+        finish()
     }
 
     override fun onStart() {
@@ -136,6 +160,7 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
             runOnUiThread { onCallStateChanged(CallManager.currentCallId ?: "none", CallManager.currentCallState, CallManager.currentPhoneNumber) }
         }
         updateSpeakerLabel()
+        syncMuteFromSystem(callChanged = false)
         updateMuteState()
         updateAudioCard(CallAudioRelay.owner)
         proximitySensor?.let { sensor ->
@@ -146,7 +171,9 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
     override fun onResume() {
         super.onResume()
         updateSpeakerLabel()
+        syncMuteFromSystem(callChanged = false)
         updateMuteState()
+        applyKeepScreenOn(CallAudioRelay.owner)
         onCallStateChanged(CallManager.currentCallId ?: "none", CallManager.currentCallState, CallManager.currentPhoneNumber)
     }
 
@@ -158,18 +185,15 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
         IncomingCallPresenter.onChanged = null
         CallManager.removeWaitingListener(waitingListener)
         sensorManager?.unregisterListener(this)
-        if (proximityWakeLock?.isHeld == true) {
-            proximityWakeLock?.release()
-        }
+        isProximityNear = false
+        releaseProximityLock()
         durationHandler.removeCallbacks(durationTicker)
         durationHandler.removeCallbacks(speakerRecheck)
         super.onStop()
     }
 
     override fun onDestroy() {
-        if (proximityWakeLock?.isHeld == true) {
-            proximityWakeLock?.release()
-        }
+        durationHandler.removeCallbacks(proximityRenew)
         super.onDestroy()
     }
 
@@ -181,7 +205,53 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
             proximityWakeLock = powerManager.newWakeLock(
                 PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK,
                 "RedmiGateway:CallProximity"
-            )
+            ).apply {
+                // Non-ref-counted so renewing the finite 10 min chunk on long calls stays idempotent
+                // and a single release() always releases it cleanly.
+                setReferenceCounted(false)
+            }
+        }
+    }
+
+    private fun applyKeepScreenOn(owner: CallAudioRelay.Owner) {
+        if (shouldKeepScreenOn(owner)) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun syncMuteFromSystem(callChanged: Boolean) {
+        val systemMuted = (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.isMicrophoneMute == true
+        isMuted = resolveMuteState(
+            owner = CallAudioRelay.owner,
+            systemMicMuted = systemMuted,
+            callChanged = callChanged,
+        )
+        if (callChanged && systemMuted && CallAudioRelay.owner == CallAudioRelay.Owner.REDMI) {
+            GatewayInCallService.setGatewayMuted(false)
+        }
+    }
+
+    private fun updateProximityLock() {
+        val hold = !isFinishing && !isDestroyed && shouldHoldProximityLock(
+            isNear = isProximityNear,
+            isSpeakerOn = GatewayInCallService.isSpeakerOn(),
+            callState = CallManager.currentCallState,
+        )
+        if (hold) {
+            proximityWakeLock?.acquire(PROXIMITY_LOCK_CHUNK_MS)
+            durationHandler.removeCallbacks(proximityRenew)
+            durationHandler.postDelayed(proximityRenew, PROXIMITY_LOCK_RENEW_MS)
+        } else {
+            releaseProximityLock()
+        }
+    }
+
+    private fun releaseProximityLock() {
+        durationHandler.removeCallbacks(proximityRenew)
+        if (proximityWakeLock?.isHeld == true) {
+            proximityWakeLock?.release()
         }
     }
 
@@ -198,21 +268,8 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
         if (event?.sensor?.type == Sensor.TYPE_PROXIMITY) {
             val distance = event.values[0]
             val maxRange = proximitySensor?.maximumRange ?: 5f
-            val isNear = distance < maxRange && distance < 5f
-            val isSpeaker = GatewayInCallService.isSpeakerOn()
-
-            // Ringing is included: the Redmi rings in a pocket, and a lit screen there shows 72 dp
-            // Answer and Reject buttons to the fabric. Taken out of the pocket it reads far and the
-            // screen comes back at once.
-            if (isNear && !isSpeaker && CallManager.currentCallState in setOf("ringing", "active", "dialing", "connecting", "holding")) {
-                if (proximityWakeLock?.isHeld == false) {
-                    proximityWakeLock?.acquire(10 * 60 * 1000L) // 10 minutes max
-                }
-            } else {
-                if (proximityWakeLock?.isHeld == true) {
-                    proximityWakeLock?.release()
-                }
-            }
+            isProximityNear = distance < maxRange && distance < 5f
+            updateProximityLock()
         }
     }
 
@@ -240,8 +297,10 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
                 runOnUiThread {
                     if (success) {
                         updateSpeakerLabel()
-                        if (GatewayInCallService.isSpeakerOn() && proximityWakeLock?.isHeld == true) {
-                            proximityWakeLock?.release()
+                        if (GatewayInCallService.isSpeakerOn()) {
+                            releaseProximityLock()
+                        } else {
+                            updateProximityLock()
                         }
                     } else {
                         // Telecom can switch the endpoint after the confirmation window closes.
@@ -285,8 +344,7 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
         }
 
         binding.moreButton.setOnClickListener {
-            // Quick toggle speaker / earphone route
-            binding.speaker.performClick()
+            minimizeCallScreen()
         }
 
         binding.hangup.setOnClickListener {
@@ -434,8 +492,11 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
             binding.speaker.isEnabled = !onIPhone
             // The person talks on the iPhone and this phone is in a pocket: let its screen time out
             // instead of keeping a lit hang-up button against the fabric for the whole call.
-            if (onIPhone) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            else window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            applyKeepScreenOn(owner)
+            if (!onIPhone) {
+                syncMuteFromSystem(callChanged = false)
+                updateMuteState()
+            }
             val iPhoneConnected = iPhoneAudioLinkUp()
             when (owner) {
                 CallAudioRelay.Owner.IPHONE -> {
@@ -511,8 +572,20 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
                 if (CallManager.isCallLive()) {
                     return@runOnUiThread
                 }
+                currentTrackedCallId = null
+                isMuted = false
+                activeSinceMillis = 0L
+                CallUiState.clearMinimized()
+                releaseProximityLock()
                 finish()
                 return@runOnUiThread
+            }
+            if (callId.isNotBlank() && callId != "none" && callId != currentTrackedCallId) {
+                val switchedCall = currentTrackedCallId != null
+                currentTrackedCallId = callId
+                activeSinceMillis = 0L
+                syncMuteFromSystem(callChanged = switchedCall)
+                updateMuteState()
             }
             val isConf = CallManager.isConference
             if (isConf) {
@@ -649,4 +722,31 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
             }
         }.start()
     }
+}
+
+/**
+ * Whether [CallActivity] should keep the screen awake for the given audio owner.
+ * Cleared while the iPhone owns call audio so a face-up Redmi does not burn screen power.
+ */
+internal fun shouldKeepScreenOn(owner: CallAudioRelay.Owner): Boolean =
+    owner != CallAudioRelay.Owner.IPHONE
+
+private val PROXIMITY_ACTIVE_STATES = setOf("ringing", "active", "dialing", "connecting", "holding")
+
+/** Whether the proximity screen-off wake lock should be held (and renewed on long calls). */
+internal fun shouldHoldProximityLock(isNear: Boolean, isSpeakerOn: Boolean, callState: String): Boolean =
+    isNear && !isSpeakerOn && callState in PROXIMITY_ACTIVE_STATES
+
+/**
+ * Resolves the UI mute toggle state from the real system microphone mute and call transitions.
+ * Prevents a muted flag from leaking into a subsequent call when [CallActivity] is reused.
+ */
+internal fun resolveMuteState(
+    owner: CallAudioRelay.Owner,
+    systemMicMuted: Boolean,
+    callChanged: Boolean,
+): Boolean = when {
+    owner != CallAudioRelay.Owner.REDMI -> false
+    callChanged -> false
+    else -> systemMicMuted
 }
