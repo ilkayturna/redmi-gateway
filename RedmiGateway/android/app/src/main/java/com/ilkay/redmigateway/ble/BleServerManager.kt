@@ -1054,10 +1054,15 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
             journalNudgeAttempts++
         }
         socketNudges++
+        val bypassBackoff = com.ilkay.redmigateway.push.shouldBypassSocketWakeBackoff(
+            transferActive = transferActive,
+            hasLiveCall = hasLiveCall,
+            hasWaitingCall = hasWaitingCall,
+        )
         // Never silent: this line is how anyone can tell the nudge is happening at all.
-        Log.i(TAG, "iPhone holds a Bluetooth link but no socket; urgent wake nudge $socketNudges (transfer=$transferActive)")
+        Log.i(TAG, "iPhone holds a Bluetooth link but no socket; urgent wake nudge $socketNudges (transfer=$transferActive live=$hasLiveCall waiting=$hasWaitingCall)")
         notifyCharacteristicToSubscribers(characteristic, buildStateBytes())
-        com.ilkay.redmigateway.push.CallWakePush.wakeMissingSocket(urgent = true, bypassBackoff = transferActive)
+        com.ilkay.redmigateway.push.CallWakePush.wakeMissingSocket(urgent = true, bypassBackoff = bypassBackoff)
         // Back off as the count grows while the urgent reason remains active.
         val pause = when {
             socketNudges < 4 -> 15_000L

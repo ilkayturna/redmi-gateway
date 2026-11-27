@@ -121,15 +121,21 @@ class GatewayService : Service(), GatewayWebSocketServer.ServerListener {
     private var lastBatteryBand: String? = null
 
     /**
-     * ACTION_BATTERY_CHANGED arrives for every percent and every temperature step; only a change of
-     * band (ok, low, critical, charging) re-evaluates health, and nothing is logged per broadcast.
+     * ACTION_BATTERY_CHANGED arrives for every percent and every temperature step; battery APNs
+     * hysteresis runs directly on the sticky/passive broadcast with 0 extra wakeups, and health
+     * re-evaluates only when the band or low/critical alert threshold changes.
      */
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            val band = HealthReporter.batteryFrom(intent)?.band ?: "unknown"
-            if (band == lastBatteryBand) return
+            val battery = HealthReporter.batteryFrom(intent)
+            runCatching { HealthReporter.onBatteryChanged(context, battery) }
+                .onFailure { Log.w(TAG, "Battery alert check failed", it) }
+            val band = battery?.band ?: "unknown"
+            val alertKey = batteryAlertKey(battery)
+            val combined = "$band|${alertKey ?: ""}"
+            if (combined == lastBatteryBand) return
             val first = lastBatteryBand == null
-            lastBatteryBand = band
+            lastBatteryBand = combined
             // Registering delivers the sticky state at once; the start-up evaluation covers that one.
             if (!first) evaluateHealth("battery $band")
         }

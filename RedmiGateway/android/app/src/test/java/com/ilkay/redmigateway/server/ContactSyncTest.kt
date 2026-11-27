@@ -149,4 +149,174 @@ class ContactSyncTest {
         assertEquals("Yeni Kişi", insert.name)
         assertEquals(listOf("05351234567"), insert.numbers)
     }
+
+    // ---- Redmi -> iPhone PendingIosContact queue, framing, VPN guard & Bug #1/#4 (v2.0.28) ----
+
+    @Test
+    fun pendingIosContactsEncodeDecodeMergeAndCapAt200() {
+        val initial = listOf(
+            PendingIosContact("redmi_5321112233", "Ali", listOf("+90 532 111 22 33"), updatedAt = 100L),
+        )
+        // Coalesce by normalized primary number with newer edit
+        val merged1 = mergePendingIosContact(
+            initial,
+            PendingIosContact("other_id", "Ali Yeni", listOf("05321112233"), updatedAt = 200L),
+        )
+        assertEquals(1, merged1.size)
+        assertEquals("Ali Yeni", merged1.single().name)
+        assertEquals(200L, merged1.single().updatedAt)
+
+        // Older edit must not overwrite newer one
+        val mergedOlder = mergePendingIosContact(
+            merged1,
+            PendingIosContact("other_id", "Eski", listOf("05321112233"), updatedAt = 150L),
+        )
+        assertEquals("Ali Yeni", mergedOlder.single().name)
+
+        // Round-trip serialization
+        val raw = encodePendingIosContacts(merged1)
+        assertEquals(merged1, decodePendingIosContacts(raw))
+        assertEquals(emptyList<PendingIosContact>(), decodePendingIosContacts("{broken"))
+
+        // Cap at 200 newest
+        var queue = emptyList<PendingIosContact>()
+        for (i in 1..215) {
+            queue = mergePendingIosContact(
+                queue,
+                PendingIosContact("redmi_532000%04d".format(i), "Kişi $i", listOf("0532000%04d".format(i)), updatedAt = i.toLong()),
+            )
+        }
+        assertEquals(MAX_PENDING_IOS_CONTACTS, queue.size)
+        assertEquals(16L, queue.minOf { it.updatedAt })
+        assertEquals(215L, queue.maxOf { it.updatedAt })
+    }
+
+    @Test
+    fun buildContactUpsertFrameCapsBatchSizeAndBytes() {
+        val items = (1..40).map { i ->
+            PendingIosContact(
+                id = "redmi_532000%04d".format(i),
+                name = "Uzun İsimli Kişi $i " + "A".repeat(80),
+                numbers = listOf("+90 532 000 %04d".format(i)),
+                updatedAt = i.toLong(),
+            )
+        }
+        val frame = buildContactUpsertFrame("sync-up-1", items)
+        assertEquals("contact_upsert", frame.getString("type"))
+        assertEquals("sync-up-1", frame.getString("syncId"))
+        val arr = frame.getJSONArray("items")
+        assertTrue("batch capped at <=25", arr.length() in 1..CONTACT_UPSERT_BATCH_LIMIT)
+        val wireBytes = frame.toString().toByteArray(Charsets.UTF_8).size
+        assertTrue("frame must stay <12KB (was $wireBytes)", wireBytes < CONTACT_UPSERT_MAX_FRAME_BYTES)
+
+        // Very large items hit byte cap before 25 items (25 * ~700B > 12KB)
+        val hugeItems = (1..25).map { i ->
+            PendingIosContact(
+                id = "redmi_533000%04d".format(i),
+                name = "N".repeat(160),
+                numbers = (1..20).map { j -> "+90 533 %03d %04d 0000 1111".format(j, i) },
+                updatedAt = i.toLong(),
+            )
+        }
+        val hugeFrame = buildContactUpsertFrame("sync-huge", hugeItems)
+        val hugeBytes = hugeFrame.toString().toByteArray(Charsets.UTF_8).size
+        assertTrue("huge batch must stay <12KB (was $hugeBytes)", hugeBytes < CONTACT_UPSERT_MAX_FRAME_BYTES)
+        assertTrue("huge batch split below 25", hugeFrame.getJSONArray("items").length() < 25)
+    }
+
+    @Test
+    fun atomicPendingQueueAckPreservesConcurrentNewerEdits() {
+        val tmpDir = java.nio.file.Files.createTempDirectory("pending_ios_test").toFile()
+        try {
+            val c1 = PendingIosContact("redmi_5321112233", "Ayşe", listOf("05321112233"), updatedAt = 1_000L)
+            val c2 = PendingIosContact("redmi_5334445566", "Veli", listOf("05334445566"), updatedAt = 1_000L)
+            ContactResolver.enqueuePendingIosContactToDir(tmpDir, c1)
+            ContactResolver.enqueuePendingIosContactToDir(tmpDir, c2)
+
+            // Snapshot in-flight batch at updatedAt=1000
+            val inFlight = ContactResolver.peekPendingIosContactsFromDir(tmpDir, 25).associate { it.id to it.updatedAt }
+            assertEquals(2, inFlight.size)
+
+            // Concurrent edit updates c2 while batch is in flight
+            val c2Newer = PendingIosContact("redmi_5334445566", "Veli Güncel", listOf("05334445566"), updatedAt = 2_000L)
+            ContactResolver.enqueuePendingIosContactToDir(tmpDir, c2Newer)
+
+            // Ack of older batch drops c1 (1000 <= 1000) but KEEPS c2 (2000 > 1000)!
+            val remaining = ContactResolver.ackPendingIosContactsInDir(tmpDir, inFlight)
+            assertEquals(1, remaining)
+            val left = ContactResolver.peekPendingIosContactsFromDir(tmpDir, 25)
+            assertEquals(1, left.size)
+            assertEquals("Veli Güncel", left.single().name)
+            assertEquals(2_000L, left.single().updatedAt)
+
+            // Ack of newer edit empties the queue
+            assertEquals(0, ContactResolver.ackPendingIosContactsInDir(tmpDir, mapOf(c2Newer.id to 2_000L)))
+            assertTrue(ContactResolver.peekPendingIosContactsFromDir(tmpDir, 25).isEmpty())
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun isRemoteVpnIpDetectsCgnat10064Slash10Only() {
+        assertTrue(isRemoteVpnIp("100.64.0.0"))
+        assertTrue(isRemoteVpnIp("100.64.0.1"))
+        assertTrue(isRemoteVpnIp("100.100.42.7"))
+        assertTrue(isRemoteVpnIp("100.127.255.255"))
+        assertTrue(isRemoteVpnIp("::ffff:100.88.1.2"))
+
+        assertFalse(isRemoteVpnIp("100.63.255.255"))
+        assertFalse(isRemoteVpnIp("100.128.0.0"))
+        assertFalse(isRemoteVpnIp("192.168.1.100"))
+        assertFalse(isRemoteVpnIp("192.168.43.10"))
+        assertFalse(isRemoteVpnIp("10.0.0.5"))
+        assertFalse(isRemoteVpnIp("172.20.10.2"))
+        assertFalse(isRemoteVpnIp(null))
+        assertFalse(isRemoteVpnIp(""))
+        assertFalse(isRemoteVpnIp("unknown"))
+        assertFalse(isRemoteVpnIp("100.64.0.999"))
+    }
+
+    @Test
+    fun applySyncedContactsToCacheDoesNotFloodListenersForInactiveContacts() {
+        val cache = HashMap<String, String>()
+        cache["5321112233"] = "Unchanged Active"
+        val contacts = (1..1_000).map { i ->
+            SyncedContact("id_$i", "Kişi $i", listOf("0530000%04d".format(i)))
+        } + listOf(
+            SyncedContact("active_same", "Unchanged Active", listOf("+90 532 111 22 33")),
+            SyncedContact("active_new", "Changed Active", listOf("+90 533 222 33 44")),
+            SyncedContact("waiting_new", "Waiting Caller", listOf("0534 333 44 55")),
+        )
+
+        val notifications = applySyncedContactsToCache(
+            clean = contacts,
+            targetCache = cache,
+            activeCallNumbers = setOf("05321112233", "05332223344", "+905343334455"),
+        )
+        assertEquals(1_003, cache.size)
+        // Only the 2 changed active/waiting contacts fire; 1,000 idle + 1 unchanged active do NOT fire
+        assertEquals(2, notifications.size)
+        assertEquals(setOf("Changed Active", "Waiting Caller"), notifications.map { it.second }.toSet())
+    }
+
+    @Test
+    fun localContactNumberEditReplacesInPlaceWithoutDuplicate() {
+        val before = listOf(
+            SyncedContact("local_5321112233", "Eski Ad", listOf("0532 111 22 33")),
+            SyncedContact("c_other", "Diğer", listOf("0535 000 11 22")),
+        )
+        val after = updateSyncedListForLocalSave(
+            current = before,
+            cleanName = "Yeni Ad",
+            cleanNumber = "+90 533 999 88 77",
+            originalNumber = "0532 111 22 33",
+        )
+        assertEquals(2, after.size)
+        val edited = after[0]
+        assertEquals("local_5339998877", edited.id)
+        assertEquals("Yeni Ad", edited.name)
+        assertEquals(listOf("+90 533 999 88 77"), edited.numbers)
+        assertTrue(after.none { c -> c.numbers.any { ContactResolver.normalize(it) == "5321112233" } })
+    }
 }

@@ -177,11 +177,18 @@ object PushNotifier : CallManager.CallListener, CallJournal.Listener, SmsJournal
      * The Redmi's health alert (docs/WAVE1-CONTRACT.md section 4). It carries no sealed part: the
      * text names a fault on the Redmi, never a person. Returns false when nothing could be sent.
      */
-    fun pushHealth(title: String, body: String, done: (String?) -> Unit): Boolean {
+    fun pushHealth(
+        title: String,
+        body: String,
+        collapseId: String = HEALTH_THREAD_ID,
+        lifetimeSeconds: Long = ApnsSender.ALERT_LIFETIME_SECONDS,
+        done: (String?) -> Unit,
+    ): Boolean {
         if (!ApnsSender.alertsReady) return false
         ApnsSender.sendAlert(
-            title, body, HEALTH_THREAD_ID, HEALTH_THREAD_ID,
-            category = HEALTH_CATEGORY, extra = JSONObject().put("open", "health"), done = done
+            title, body, HEALTH_THREAD_ID, collapseId,
+            category = HEALTH_CATEGORY, extra = JSONObject().put("open", "health"),
+            lifetimeSeconds = lifetimeSeconds, done = done
         )
         return true
     }

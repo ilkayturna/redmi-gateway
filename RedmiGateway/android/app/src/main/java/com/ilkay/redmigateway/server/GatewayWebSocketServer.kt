@@ -85,6 +85,10 @@ class GatewayWebSocketServer(
         fun requestContactResolution(number: String) {
             current?.requestContactResolution(number)
         }
+
+        fun flushPendingIosContacts() {
+            current?.scheduleFlushPendingIosContacts(null, 0L)
+        }
     }
 
     interface ServerListener {
@@ -117,13 +121,18 @@ class GatewayWebSocketServer(
         // Guarded by the peer's monitor, the same lock [send] seals under.
         val health = HealthDelivery()
         val contactSync = ContactSyncBuffer()
+        /** Set when this iPhone session rejects contact_upsert (e.g. Contacts permission denied). */
+        @Volatile var contactUpsertRejected = false
     }
+
+    private data class InFlightContactUpsert(val peer: Peer, val updatedAtById: Map<String, Long>)
 
     private data class Failures(var count: Int, var lockedUntil: Long)
 
     var serverListener: ServerListener? = null
     private val peers = ConcurrentHashMap<WebSocket, Peer>()
     private val failures = ConcurrentHashMap<String, Failures>()
+    private val inFlightContactUpserts = ConcurrentHashMap<String, InFlightContactUpsert>()
     private val connectionLostLock = Any()
     @Volatile private var audioOwner: WebSocket? = null
 
@@ -179,6 +188,9 @@ class GatewayWebSocketServer(
     override fun onClose(conn: WebSocket, code: Int, reason: String?, remote: Boolean) {
         val peer = peers.remove(conn)
         peer?.contactSync?.clear()
+        if (peer != null) {
+            inFlightContactUpserts.entries.removeIf { it.value.peer === peer }
+        }
         syncConnectionLostTimeout()
         // Everything needed to tell the five-reconnects-in-forty-six-seconds case apart. `remote`
         // says whether the iPhone closed the socket or this side did, the code says why, the
@@ -424,6 +436,9 @@ class GatewayWebSocketServer(
         if (wantsHealth(peer.authenticated, peer.protocol)) {
             handler.post { runCatching { HealthReporter.evaluate(context, "iPhone linked") } }
         }
+        if (peer.protocol >= 2) {
+            scheduleFlushPendingIosContacts(peer, 1_500L)
+        }
     }
 
     // ---- Commands ----
@@ -518,7 +533,12 @@ class GatewayWebSocketServer(
             }
             "push_alert_token" -> {
                 // The app's ordinary notification token, for SMS and missed calls through Apple.
-                if (peer.protocol >= 2) com.ilkay.redmigateway.push.ApnsSender.setAlertToken(json.optString("token"))
+                if (peer.protocol >= 2) {
+                    val registeredOrChanged = com.ilkay.redmigateway.push.ApnsSender.setAlertToken(json.optString("token"))
+                    if (registeredOrChanged) {
+                        handler.post { runCatching { HealthReporter.evaluate(context, "alert token registered") } }
+                    }
+                }
             }
             "unpair" -> {
                 if (peer.protocol >= 2) {
@@ -550,8 +570,71 @@ class GatewayWebSocketServer(
                 }
             }
             "contacts_sync" -> handleContactsSync(peer, json)
+            "ack" -> handleClientAck(peer, json)
             else -> send(peer, JSONObject().put("type", "error").put("code", "unknown_command").put("command", type))
         }
+    }
+
+    private fun handleClientAck(peer: Peer, json: JSONObject) {
+        val action = json.optString("action")
+        if (action == "contact_upsert") {
+            val syncId = json.optString("syncId")
+            val success = json.optBoolean("success", false)
+            val inFlight = inFlightContactUpserts.remove(syncId)
+            if (success) {
+                if (inFlight != null) {
+                    val remaining = ContactResolver.ackPendingIosContacts(context, inFlight.updatedAtById)
+                    Log.i(TAG, "contact_upsert acked syncId=$syncId acked=${inFlight.updatedAtById.size} remaining=$remaining")
+                    if (remaining > 0) {
+                        scheduleFlushPendingIosContacts(peer, 0L)
+                    }
+                }
+            } else {
+                val err = json.optString("error").ifBlank { "unknown" }
+                Log.w(TAG, "contact_upsert rejected by iPhone syncId=$syncId error=$err; keeping queued")
+                peer.contactUpsertRejected = true
+            }
+        }
+    }
+
+    private fun scheduleFlushPendingIosContacts(targetPeer: Peer?, delayMs: Long) {
+        if (delayMs > 0L) {
+            handler.postDelayed({ flushPendingIosContacts(targetPeer) }, delayMs)
+        } else {
+            handler.post { flushPendingIosContacts(targetPeer) }
+        }
+    }
+
+    private fun isEligibleForContactUpsert(peer: Peer): Boolean =
+        peer.authenticated &&
+            peer.protocol >= 2 &&
+            peer.conn.isOpen &&
+            !peer.contactUpsertRejected &&
+            !isRemoteVpnIp(remoteIp(peer))
+
+    private fun flushPendingIosContacts(targetPeer: Peer? = null) {
+        if (CallManager.isCallLive()) return
+        inFlightContactUpserts.entries.removeIf { !it.value.peer.conn.isOpen || peers[it.value.peer.conn] !== it.value.peer }
+        if (inFlightContactUpserts.isNotEmpty()) return
+        val peer = if (targetPeer != null) {
+            targetPeer.takeIf { isEligibleForContactUpsert(it) }
+        } else {
+            peers.values.firstOrNull { isEligibleForContactUpsert(it) }
+        } ?: return
+        val pending = ContactResolver.peekPendingIosContacts(context, CONTACT_UPSERT_BATCH_LIMIT)
+        if (pending.isEmpty()) return
+        val syncId = "ru_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(8)}"
+        val batch = selectContactUpsertBatch(syncId, pending)
+        if (batch.isEmpty()) return
+        val updatedAtById = batch.associate { it.id to it.updatedAt }
+        if (inFlightContactUpserts.putIfAbsent(syncId, InFlightContactUpsert(peer, updatedAtById)) != null) return
+        if (!peer.conn.isOpen || peers[peer.conn] !== peer) {
+            inFlightContactUpserts.remove(syncId)
+            return
+        }
+        val frame = buildContactUpsertFrame(syncId, batch)
+        send(peer, frame)
+        Log.i(TAG, "Sent contact_upsert syncId=$syncId items=${batch.size}")
     }
 
     private fun handleContactsSync(peer: Peer, json: JSONObject) {
@@ -839,6 +922,9 @@ class GatewayWebSocketServer(
         // call on hold or the calls inside a conference that the primary event never names.
         val calls = callsMessage()
         for (peer in peers.values) if (peer.authenticated && peer.protocol >= 2) send(peer, calls)
+        if (state == "idle" && !CallManager.isCallLive()) {
+            scheduleFlushPendingIosContacts(null, 0L)
+        }
         if (callId == "none" && state == "idle") return
         broadcast(callEvent(callId, state, number))
     }
@@ -1002,6 +1088,7 @@ class GatewayWebSocketServer(
             detach()
             audioOwner = null
             CallAudioRelay.disarm("gateway_stopped")
+            inFlightContactUpserts.clear()
             peers.clear()
             syncConnectionLostTimeout()
             stop(1000)
@@ -1211,4 +1298,22 @@ internal class RateLimitedNote(private val intervalMs: Long) {
         suppressed = 0
         return held
     }
+}
+
+/**
+ * Whether [ip] is in the CGNAT / Tailscale / WireGuard remote VPN range (`100.64.0.0/10`,
+ * i.e. `100.64.0.0` through `100.127.255.255`), mirroring iOS `GatewayConnection.isVpnAddress`.
+ * Bulk contact upserts stay off remote VPN links to respect mobile data (IMMUTABLE_RULES #5).
+ */
+internal fun isRemoteVpnIp(ip: String?): Boolean {
+    if (ip.isNullOrBlank()) return false
+    val cleaned = ip.trim().removePrefix("::ffff:")
+    val parts = cleaned.split('.')
+    if (parts.size != 4) return false
+    val a = parts[0].toIntOrNull() ?: return false
+    val b = parts[1].toIntOrNull() ?: return false
+    val c = parts[2].toIntOrNull() ?: return false
+    val d = parts[3].toIntOrNull() ?: return false
+    if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return false
+    return a == 100 && b in 64..127
 }

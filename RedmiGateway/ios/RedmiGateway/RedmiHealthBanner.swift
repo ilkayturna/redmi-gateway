@@ -10,6 +10,7 @@ import UserNotifications
 /// detail and the fix.
 struct RedmiHealthBanner: View {
     @ObservedObject private var connection = GatewayConnection.shared
+    @ObservedObject private var ble = BLECentralManager.shared
     let openSettings: () -> Void
 
     var body: some View {
@@ -39,12 +40,21 @@ struct RedmiHealthBanner: View {
     }
 
     private var warning: Warning? {
-        guard connection.isPaired, let health = connection.redmiHealth else { return nil }
-        if health.hasAudioCriticalProblem {
+        guard connection.isPaired else { return nil }
+        let health = connection.redmiHealth
+        if let health, health.hasAudioCriticalProblem {
             return Warning(text: "Redmi'de sorun: iPhone'da görüşme sesi çalışmaz",
                            icon: "exclamationmark.triangle.fill", tint: .red)
         }
-        if health.batteryNeedsCharging, let level = health.battery?.level {
+        if let health, health.batteryCritical, let level = health.battery?.level {
+            return Warning(text: "Redmi'nin pili kritik (%\(level)) · hemen şarja tak",
+                           icon: "battery.0", tint: .red)
+        }
+        if ble.isPairingBroken || (health?.hasBluetoothPairingProblem == true && !ble.isConnected) {
+            return Warning(text: "Bluetooth eşleşmesi bozuk — Ayarlar > Bluetooth > Redmi Note 8 > Bu Aygıtı Unut",
+                           icon: "exclamationmark.circle.fill", tint: .orange)
+        }
+        if let health, health.batteryNeedsCharging, let level = health.battery?.level {
             return Warning(text: "Redmi'nin pili %\(level) · şarja tak", icon: "battery.25", tint: .orange)
         }
         return nil
@@ -61,9 +71,16 @@ struct RedmiHealthBanner: View {
 @MainActor
 enum RedmiHealthAlert {
     static let identifier = "health"
+    static let batteryIdentifier = "redmi-battery"
     private static let notifiedKey = "redmi_health_notified_codes"
 
     static func evaluate(_ health: RedmiHealth) {
+        evaluateAudioCritical(health)
+        evaluateBatteryClear(health)
+        evaluateBluetoothPairing(health)
+    }
+
+    private static func evaluateAudioCritical(_ health: RedmiHealth) {
         let codes = health.audioCriticalCodes
         let key = codes.joined(separator: ",")
         let defaults = UserDefaults.standard
@@ -81,6 +98,20 @@ enum RedmiHealthAlert {
         center.getDeliveredNotifications { delivered in
             let alreadyShown = delivered.contains { $0.request.identifier == id }
             Task { @MainActor in RedmiHealthAlert.post(body: body, codes: key, quietly: alreadyShown) }
+        }
+    }
+
+    private static func evaluateBatteryClear(_ health: RedmiHealth) {
+        let charging = health.battery?.charging == true
+        let recovered = (health.battery?.level).map { $0 >= 22 } ?? false
+        if charging || recovered {
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [batteryIdentifier])
+        }
+    }
+
+    private static func evaluateBluetoothPairing(_ health: RedmiHealth) {
+        if health.hasBluetoothPairingProblem && !BLECentralManager.shared.isConnected {
+            BLEPairingAlert.notifyIfCooldownElapsed(reason: "redmi health bluetoothPairing")
         }
     }
 

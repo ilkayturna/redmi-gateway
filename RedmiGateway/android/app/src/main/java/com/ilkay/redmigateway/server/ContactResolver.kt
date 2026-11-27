@@ -22,6 +22,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 object ContactResolver {
     private const val TAG = "ContactResolver"
     private const val SYNCED_CONTACTS_FILE = "iphone_contacts.json"
+    private const val PENDING_IOS_CONTACTS_FILE = "pending_ios_contacts.json"
     private const val UPSERT_BATCH_SIZE = 50
 
     data class SeedContact(val name: String, val numbers: List<String>)
@@ -37,6 +38,7 @@ object ContactResolver {
     private val syncedContactList = CopyOnWriteArrayList<SyncedContact>()
     private val syncLock = Any()
     private val syncedFileLock = Any()
+    private val pendingIosLock = Any()
     @Volatile private var isLoaded = false
     @Volatile private var isSyncedToSystem = false
 
@@ -335,15 +337,17 @@ object ContactResolver {
             syncedContactList.clear()
             syncedContactList.addAll(clean)
         }
-        for (contact in clean) {
-            for (num in contact.numbers) {
-                val norm = normalize(num)
-                if (norm.isNotBlank()) {
-                    cache[norm] = contact.name
-                }
-                for (listener in listeners) {
-                    runCatching { listener.onContactResolved(num, contact.name) }
-                }
+        val activeCallNumbers = runCatching {
+            buildSet {
+                com.ilkay.redmigateway.telecom.CallManager.currentPhoneNumber?.takeIf { it.isNotBlank() }?.let { add(it) }
+                com.ilkay.redmigateway.telecom.CallManager.waitingNumber?.takeIf { it.isNotBlank() }?.let { add(it) }
+                com.ilkay.redmigateway.telecom.CallManager.secondaryCallInfo()?.number?.takeIf { it.isNotBlank() }?.let { add(it) }
+            }
+        }.getOrDefault(emptySet())
+        val changedActive = applySyncedContactsToCache(clean, cache, activeCallNumbers)
+        for ((num, name) in changedActive) {
+            for (listener in listeners) {
+                runCatching { listener.onContactResolved(num, name) }
             }
         }
         val appContext = context.applicationContext
@@ -358,21 +362,18 @@ object ContactResolver {
      * Records a contact created or edited locally on the Redmi into the immediate cache + overlay
      * file so UI updates instantly even before ContactsContract's ContentObserver fires.
      */
-    fun saveLocalContact(context: Context, name: String, number: String) {
+    fun saveLocalContact(context: Context, name: String, number: String, originalNumber: String? = null) {
         val cleanName = name.trim()
         val cleanNumber = number.trim()
         if (cleanName.isBlank() || cleanNumber.isBlank()) return
         val norm = normalize(cleanNumber)
+        val origNorm = originalNumber?.trim()?.takeIf { it.isNotBlank() }?.let(::normalize)?.takeIf { it.isNotBlank() }
+        if (origNorm != null && origNorm != norm) {
+            cache.remove(origNorm)
+        }
         if (norm.isNotBlank()) cache[norm] = cleanName
         val updated = synchronized(syncedFileLock) {
-            val list = syncedContactList.toMutableList()
-            val existingIdx = list.indexOfFirst { c -> c.numbers.any { normalize(it) == norm } }
-            val entry = SyncedContact(id = "local_$norm", name = cleanName, numbers = listOf(cleanNumber))
-            if (existingIdx >= 0) {
-                list[existingIdx] = list[existingIdx].copy(name = cleanName)
-            } else {
-                list.add(entry)
-            }
+            val list = updateSyncedListForLocalSave(syncedContactList, cleanName, cleanNumber, originalNumber)
             syncedContactList.clear()
             syncedContactList.addAll(list)
             list
@@ -385,6 +386,92 @@ object ContactResolver {
         Thread({
             persistSyncedContactsToDisk(appContext, updated)
         }, "ContactResolver-LocalSave").start()
+    }
+
+    /**
+     * Queues a locally saved/edited Redmi contact for delivery to the paired iPhone via
+     * `contact_upsert`, persisting atomically in `filesDir/pending_ios_contacts.json`.
+     */
+    fun enqueuePendingIosContact(
+        context: Context,
+        name: String,
+        numbers: List<String>,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val cleanName = name.trim().take(160)
+        val cleanNums = numbers.map { it.trim().take(64) }.filter { it.isNotBlank() }.distinct()
+        if (cleanName.isBlank() || cleanNums.isEmpty()) return
+        val primaryNorm = normalize(cleanNums.first())
+        if (primaryNorm.isBlank()) return
+        val item = PendingIosContact(
+            id = "redmi_$primaryNorm",
+            name = cleanName,
+            numbers = cleanNums,
+            updatedAt = nowMs,
+        )
+        enqueuePendingIosContactToDir(context.applicationContext.filesDir, item)
+        GatewayWebSocketServer.flushPendingIosContacts()
+    }
+
+    fun peekPendingIosContacts(context: Context, limit: Int = CONTACT_UPSERT_BATCH_LIMIT): List<PendingIosContact> =
+        peekPendingIosContactsFromDir(context.applicationContext.filesDir, limit)
+
+    /**
+     * Removes only items whose `updatedAt <= ackedUpdatedAt`, preserving concurrent newer edits.
+     * Returns the number of items still pending in the queue.
+     */
+    fun ackPendingIosContacts(context: Context, ackedUpdatedAtById: Map<String, Long>): Int =
+        ackPendingIosContactsInDir(context.applicationContext.filesDir, ackedUpdatedAtById)
+
+    internal fun enqueuePendingIosContactToDir(filesDir: File, item: PendingIosContact): List<PendingIosContact> =
+        synchronized(pendingIosLock) {
+            val current = readPendingIosLocked(filesDir)
+            val merged = mergePendingIosContact(current, item)
+            writePendingIosLocked(filesDir, merged)
+            merged
+        }
+
+    internal fun peekPendingIosContactsFromDir(filesDir: File, limit: Int = CONTACT_UPSERT_BATCH_LIMIT): List<PendingIosContact> =
+        synchronized(pendingIosLock) {
+            if (limit <= 0) return emptyList()
+            readPendingIosLocked(filesDir).take(limit)
+        }
+
+    internal fun ackPendingIosContactsInDir(filesDir: File, ackedUpdatedAtById: Map<String, Long>): Int =
+        synchronized(pendingIosLock) {
+            if (ackedUpdatedAtById.isEmpty()) return readPendingIosLocked(filesDir).size
+            val current = readPendingIosLocked(filesDir)
+            val remaining = current.filter { item ->
+                val ackedAt = ackedUpdatedAtById[item.id]
+                ackedAt == null || item.updatedAt > ackedAt
+            }
+            if (remaining.size != current.size) {
+                writePendingIosLocked(filesDir, remaining)
+            }
+            remaining.size
+        }
+
+    private fun readPendingIosLocked(filesDir: File): List<PendingIosContact> {
+        val file = File(filesDir, PENDING_IOS_CONTACTS_FILE)
+        if (!file.exists()) return emptyList()
+        return runCatching { decodePendingIosContacts(file.readText(Charsets.UTF_8)) }.getOrDefault(emptyList())
+    }
+
+    private fun writePendingIosLocked(filesDir: File, items: List<PendingIosContact>) {
+        runCatching {
+            val target = File(filesDir, PENDING_IOS_CONTACTS_FILE)
+            if (items.isEmpty()) {
+                if (target.exists()) target.delete()
+                return
+            }
+            val encoded = encodePendingIosContacts(items)
+            val tmp = File(filesDir, "$PENDING_IOS_CONTACTS_FILE.tmp")
+            tmp.writeText(encoded, Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                target.writeText(encoded, Charsets.UTF_8)
+                tmp.delete()
+            }
+        }.onFailure { Log.w(TAG, "Could not persist pending iOS contacts: ${it.message}") }
     }
 
     private fun upsertSyncedContactsToSystem(context: Context, contacts: List<SyncedContact>) {
@@ -542,4 +629,75 @@ object ContactResolver {
         isLoaded = false
         isSyncedToSystem = false
     }
+}
+
+/**
+ * Updates [targetCache] from synced contacts and returns ONLY the `(number, name)` pairs whose
+ * cached value actually changed AND whose normalized number matches one of [activeCallNumbers].
+ * Avoids flooding CallActivity's UI thread with ~1,500 runnables during a full iPhone contact sync.
+ */
+internal fun applySyncedContactsToCache(
+    clean: List<SyncedContact>,
+    targetCache: MutableMap<String, String>,
+    activeCallNumbers: Set<String>,
+): List<Pair<String, String>> {
+    val activeNorms = activeCallNumbers.mapNotNull { n -> ContactResolver.normalize(n).takeIf { it.isNotBlank() } }.toSet()
+    val toNotify = ArrayList<Pair<String, String>>()
+    for (contact in clean) {
+        for (num in contact.numbers) {
+            val norm = ContactResolver.normalize(num)
+            if (norm.isNotBlank()) {
+                val previous = targetCache.put(norm, contact.name)
+                if (previous != contact.name && norm in activeNorms) {
+                    toNotify.add(num to contact.name)
+                }
+            }
+        }
+    }
+    return toNotify
+}
+
+/**
+ * Updates the in-memory synced contact overlay in-place when editing a contact's name or phone
+ * number, removing the stale [originalNumber] so no duplicate row remains.
+ */
+internal fun updateSyncedListForLocalSave(
+    current: List<SyncedContact>,
+    cleanName: String,
+    cleanNumber: String,
+    originalNumber: String?,
+): List<SyncedContact> {
+    val norm = ContactResolver.normalize(cleanNumber)
+    val origNorm = originalNumber?.trim()?.takeIf { it.isNotBlank() }
+        ?.let(ContactResolver::normalize)?.takeIf { it.isNotBlank() }
+    val list = current.toMutableList()
+    val origIdx = if (origNorm != null && origNorm != norm) {
+        list.indexOfFirst { c -> c.numbers.any { ContactResolver.normalize(it) == origNorm } }
+    } else -1
+    val newIdx = list.indexOfFirst { c -> c.numbers.any { ContactResolver.normalize(it) == norm } }
+
+    when {
+        origIdx >= 0 -> {
+            val old = list[origIdx]
+            val replacedNumbers = old.numbers
+                .map { if (ContactResolver.normalize(it) == origNorm) cleanNumber else it }
+                .distinctBy { ContactResolver.normalize(it) }
+            val newId = if (old.id == "local_$origNorm") "local_$norm" else old.id
+            list[origIdx] = old.copy(id = newId, name = cleanName, numbers = replacedNumbers)
+            if (newIdx >= 0 && newIdx != origIdx) {
+                list.removeAt(newIdx)
+            }
+        }
+        newIdx >= 0 -> {
+            val old = list[newIdx]
+            val replacedNumbers = old.numbers
+                .map { if (ContactResolver.normalize(it) == norm) cleanNumber else it }
+                .distinctBy { ContactResolver.normalize(it) }
+            list[newIdx] = old.copy(name = cleanName, numbers = replacedNumbers)
+        }
+        else -> {
+            list.add(SyncedContact(id = "local_$norm", name = cleanName, numbers = listOf(cleanNumber)))
+        }
+    }
+    return list
 }

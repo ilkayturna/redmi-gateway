@@ -113,7 +113,7 @@ object CallWakePush {
         }
         if (started) {
             if (bypassBackoff) {
-                Log.i(TAG, "Audio-transfer wake push sent (bypassed backoff)")
+                Log.i(TAG, "Call/transfer wake push sent (bypassed backoff)")
             } else {
                 val pauseSec = ((socketWakeNotBefore - now) / 1000L).coerceAtLeast(0L)
                 Log.i(TAG, "Socket wake push sent (wake $socketWakeCount, next in ${pauseSec}s)")
@@ -191,6 +191,17 @@ internal fun canSendSocketWake(
     }
     return nowMs >= notBeforeMs
 }
+
+/**
+ * Live/waiting calls and user-initiated audio transfers must never be starved by a 15-minute
+ * background journal wake backoff (iOS closes sockets ~1s after finishCatchUp so SOCKET_HEALTHY_MS
+ * never resets socketWakeCount).
+ */
+internal fun shouldBypassSocketWakeBackoff(
+    transferActive: Boolean,
+    hasLiveCall: Boolean,
+    hasWaitingCall: Boolean,
+): Boolean = transferActive || hasLiveCall || hasWaitingCall
 
 internal fun idleWakePauseMs(sent: Int): Long = when {
     sent < 3 -> 60_000L

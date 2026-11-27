@@ -91,4 +91,58 @@ class IdleWakeBackoffTest {
         }
         assertEquals("an hour of sleep should send twelve idle wakes", 12, sent)
     }
+
+    @Test
+    fun liveOrWaitingCallBypassesJournalWakeBackoff() {
+        // Journal-only nudges must NOT bypass backoff
+        org.junit.Assert.assertFalse(
+            shouldBypassSocketWakeBackoff(transferActive = false, hasLiveCall = false, hasWaitingCall = false)
+        )
+        // Live call, waiting call, and audio transfer MUST bypass 15-minute journal backoff (Bug #2)
+        assertTrue(shouldBypassSocketWakeBackoff(transferActive = true, hasLiveCall = false, hasWaitingCall = false))
+        assertTrue(shouldBypassSocketWakeBackoff(transferActive = false, hasLiveCall = true, hasWaitingCall = false))
+        assertTrue(shouldBypassSocketWakeBackoff(transferActive = false, hasLiveCall = false, hasWaitingCall = true))
+
+        val now = 100_000L
+        val fifteenMinLater = now + 900_000L
+        // Journal nudge is blocked while inside 15m backoff
+        org.junit.Assert.assertFalse(
+            canSendSocketWake(
+                urgent = true,
+                bypassBackoff = false,
+                nowMs = now,
+                notBeforeMs = fifteenMinLater,
+                lastTransferAtMs = 0L,
+            )
+        )
+        // Live call bypasses the 15m journal backoff
+        assertTrue(
+            canSendSocketWake(
+                urgent = true,
+                bypassBackoff = shouldBypassSocketWakeBackoff(false, hasLiveCall = true, hasWaitingCall = false),
+                nowMs = now,
+                notBeforeMs = fifteenMinLater,
+                lastTransferAtMs = 0L,
+            )
+        )
+        // Anti-spam floor (4s) still prevents rapid double-taps
+        org.junit.Assert.assertFalse(
+            canSendSocketWake(
+                urgent = true,
+                bypassBackoff = true,
+                nowMs = now + 2_000L,
+                notBeforeMs = fifteenMinLater,
+                lastTransferAtMs = now,
+            )
+        )
+        assertTrue(
+            canSendSocketWake(
+                urgent = true,
+                bypassBackoff = true,
+                nowMs = now + TRANSFER_WAKE_FLOOR_MS,
+                notBeforeMs = fifteenMinLater,
+                lastTransferAtMs = now,
+            )
+        )
+    }
 }

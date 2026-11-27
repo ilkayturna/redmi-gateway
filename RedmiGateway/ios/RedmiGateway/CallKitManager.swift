@@ -1618,6 +1618,7 @@ final class CallKitManager: NSObject, CXProviderDelegate {
             }
             self.audioPathLog("no didActivate 1 s after the resume; taking the session as active (requested=\(self.audioRequested), endpoint=\(self.endpoint != nil))")
             self.audioActivated = true
+            AudioEngine.shared.noteCallKitActivated()
             self.maybeStartAudio(for: owner)
         }
     }
@@ -1648,6 +1649,7 @@ final class CallKitManager: NSObject, CXProviderDelegate {
 
     func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
         audioActivated = true
+        AudioEngine.shared.noteCallKitActivated()
         resumeAudioTask?.cancel()
         resumeAudioTask = nil
         audioPathLog("didActivate received")

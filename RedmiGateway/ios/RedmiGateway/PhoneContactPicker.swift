@@ -300,49 +300,157 @@ final class PhoneContactDirectory: ObservableObject {
         return nil
     }
 
+    enum ContactImportError: Error {
+        case notAuthorized
+    }
+
     private func fetch() {
         hasLoaded = true
-        let store = self.store
         DispatchQueue.global(qos: .userInitiated).async {
-            let keys: [CNKeyDescriptor] = [
-                CNContactFormatter.descriptorForRequiredKeys(for: .fullName),
-                CNContactPhoneNumbersKey as CNKeyDescriptor,
-                CNContactThumbnailImageDataKey as CNKeyDescriptor
-            ]
-            let request = CNContactFetchRequest(keysToFetch: keys)
-            request.sortOrder = .userDefault
-            var entries: [PhoneContact] = []
-            try? store.enumerateContacts(with: request) { contact, _ in
-                var seen = Set<String>()
-                var numbers: [String] = []
-                var labels: [String] = []
-                for labeled in contact.phoneNumbers {
-                    let number = labeled.value.stringValue
-                    let key = PhoneIdentity.key(number)
-                    guard !key.isEmpty, seen.insert(key).inserted else { continue }
-                    numbers.append(number)
-                    labels.append(labeled.label.map { CNLabeledValue<CNPhoneNumber>.localizedString(forLabel: $0) } ?? "")
-                }
-                guard !numbers.isEmpty else { return }
-                let name = CNContactFormatter.string(from: contact, style: .fullName) ?? numbers[0]
-                entries.append(PhoneContact(id: contact.identifier, name: name, numbers: numbers,
-                                            thumbnail: contact.thumbnailImageData, labels: labels))
-            }
-            entries.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            let entries = Self.loadAllContacts()
             DispatchQueue.main.async {
-                let directory = PhoneContactDirectory.shared
-                directory.contacts = entries
-                var index: [String: PhoneContact] = [:]
-                for entry in entries {
-                    for number in entry.numbers {
-                        for key in PhoneIdentity.matchKeys(number) where index[key] == nil {
-                            index[key] = entry
-                        }
-                    }
-                }
-                directory.byKey = index
+                PhoneContactDirectory.shared.applyFetchedContacts(entries)
             }
         }
+    }
+
+    /// Re-fetches contacts immediately and returns the updated sorted directory.
+    func refreshAndReturnContacts() async -> [PhoneContact] {
+        hasLoaded = true
+        let entries: [PhoneContact] = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: Self.loadAllContacts())
+            }
+        }
+        applyFetchedContacts(entries)
+        return entries
+    }
+
+    /// Imports new contacts saved on the Redmi into iOS Contacts without creating duplicates or
+    /// overwriting existing iPhone contacts. Strictly requires full `.authorized` access and never
+    /// reads or writes contact notes.
+    func importFromRedmi(_ items: [ContactUpsertItem]) async -> Result<(added: Int, skipped: Int), Error> {
+        guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else {
+            return .failure(ContactImportError.notAuthorized)
+        }
+        guard !items.isEmpty else {
+            return .success((added: 0, skipped: 0))
+        }
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let store = CNContactStore()
+                do {
+                    var existingKeys = Set<String>()
+                    let request = CNContactFetchRequest(keysToFetch: [CNContactPhoneNumbersKey as CNKeyDescriptor])
+                    try store.enumerateContacts(with: request) { contact, _ in
+                        for labeled in contact.phoneNumbers {
+                            for key in PhoneIdentity.matchKeys(labeled.value.stringValue) where !key.isEmpty {
+                                existingKeys.insert(key)
+                            }
+                        }
+                    }
+
+                    var insertedKeys = Set<String>()
+                    var added = 0
+                    var skipped = 0
+                    let saveRequest = CNSaveRequest()
+
+                    for item in items {
+                        var uniqueNumbers: [String] = []
+                        var seenLocalKeys = Set<String>()
+                        var itemKeys = Set<String>()
+                        for raw in item.numbers {
+                            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !clean.isEmpty else { continue }
+                            let primaryKey = PhoneIdentity.key(clean)
+                            guard !primaryKey.isEmpty else { continue }
+                            if seenLocalKeys.insert(primaryKey).inserted {
+                                uniqueNumbers.append(clean)
+                            }
+                            for key in PhoneIdentity.matchKeys(clean) where !key.isEmpty {
+                                itemKeys.insert(key)
+                            }
+                        }
+                        guard !uniqueNumbers.isEmpty, !itemKeys.isEmpty else {
+                            skipped += 1
+                            continue
+                        }
+                        if itemKeys.contains(where: { existingKeys.contains($0) || insertedKeys.contains($0) }) {
+                            skipped += 1
+                            continue
+                        }
+
+                        let contact = CNMutableContact()
+                        let trimmedName = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let parts = trimmedName.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                        if parts.isEmpty {
+                            contact.givenName = uniqueNumbers[0]
+                        } else if parts.count == 1 {
+                            contact.givenName = parts[0]
+                        } else {
+                            contact.givenName = parts.dropLast().joined(separator: " ")
+                            contact.familyName = parts.last ?? ""
+                        }
+                        contact.phoneNumbers = uniqueNumbers.map {
+                            CNLabeledValue(label: CNLabelPhoneNumberMobile, value: CNPhoneNumber(stringValue: $0))
+                        }
+                        saveRequest.add(contact, toContainerWithIdentifier: nil)
+                        insertedKeys.formUnion(itemKeys)
+                        added += 1
+                    }
+
+                    if added > 0 {
+                        try store.execute(saveRequest)
+                    }
+                    continuation.resume(returning: .success((added: added, skipped: skipped)))
+                } catch {
+                    continuation.resume(returning: .failure(error))
+                }
+            }
+        }
+    }
+
+    private func applyFetchedContacts(_ entries: [PhoneContact]) {
+        contacts = entries
+        var index: [String: PhoneContact] = [:]
+        for entry in entries {
+            for number in entry.numbers {
+                for key in PhoneIdentity.matchKeys(number) where index[key] == nil {
+                    index[key] = entry
+                }
+            }
+        }
+        byKey = index
+    }
+
+    nonisolated private static func loadAllContacts() -> [PhoneContact] {
+        let store = CNContactStore()
+        let keys: [CNKeyDescriptor] = [
+            CNContactFormatter.descriptorForRequiredKeys(for: .fullName),
+            CNContactPhoneNumbersKey as CNKeyDescriptor,
+            CNContactThumbnailImageDataKey as CNKeyDescriptor
+        ]
+        let request = CNContactFetchRequest(keysToFetch: keys)
+        request.sortOrder = .userDefault
+        var entries: [PhoneContact] = []
+        try? store.enumerateContacts(with: request) { contact, _ in
+            var seen = Set<String>()
+            var numbers: [String] = []
+            var labels: [String] = []
+            for labeled in contact.phoneNumbers {
+                let number = labeled.value.stringValue
+                let key = PhoneIdentity.key(number)
+                guard !key.isEmpty, seen.insert(key).inserted else { continue }
+                numbers.append(number)
+                labels.append(labeled.label.map { CNLabeledValue<CNPhoneNumber>.localizedString(forLabel: $0) } ?? "")
+            }
+            guard !numbers.isEmpty else { return }
+            let name = CNContactFormatter.string(from: contact, style: .fullName) ?? numbers[0]
+            entries.append(PhoneContact(id: contact.identifier, name: name, numbers: numbers,
+                                        thumbnail: contact.thumbnailImageData, labels: labels))
+        }
+        entries.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return entries
     }
 
     // MARK: - Favorites

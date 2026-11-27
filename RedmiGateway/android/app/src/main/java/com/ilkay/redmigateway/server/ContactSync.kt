@@ -268,3 +268,153 @@ internal fun mergeContactRows(
     }
     return rows.distinctBy { keyOf(it.number) + "|" + it.name }
 }
+
+/** A contact created or edited on the Redmi queued for upsert onto the paired iPhone. */
+data class PendingIosContact(
+    val id: String,
+    val name: String,
+    val numbers: List<String>,
+    val updatedAt: Long,
+)
+
+internal const val MAX_PENDING_IOS_CONTACTS = 200
+internal const val CONTACT_UPSERT_BATCH_LIMIT = 25
+internal const val CONTACT_UPSERT_MAX_FRAME_BYTES = 12_000
+
+/** Serializes queued Redmi->iPhone contact upserts for atomic disk persistence. */
+internal fun encodePendingIosContacts(items: List<PendingIosContact>): String {
+    val array = JSONArray()
+    for (item in items) {
+        val cleanName = item.name.trim().take(160)
+        val cleanNums = item.numbers.map { it.trim().take(64) }.filter { it.isNotBlank() }.distinct()
+        if (item.id.isBlank() || cleanName.isBlank() || cleanNums.isEmpty()) continue
+        val nums = JSONArray()
+        cleanNums.forEach { nums.put(it) }
+        array.put(
+            JSONObject()
+                .put("id", item.id.trim().take(128))
+                .put("name", cleanName)
+                .put("numbers", nums)
+                .put("updatedAt", item.updatedAt)
+        )
+    }
+    return JSONObject().put("v", 1).put("items", array).toString()
+}
+
+/** Deserializes `filesDir/pending_ios_contacts.json`; returns empty list on malformed input. */
+internal fun decodePendingIosContacts(raw: String): List<PendingIosContact> = runCatching {
+    val root = JSONObject(raw)
+    val items = root.optJSONArray("items") ?: return emptyList()
+    val result = ArrayList<PendingIosContact>(items.length())
+    for (i in 0 until items.length()) {
+        val obj = items.optJSONObject(i) ?: continue
+        val id = obj.optString("id").trim().take(128)
+        val name = obj.optString("name").trim().take(160)
+        if (id.isBlank() || name.isBlank()) continue
+        val numsArr = obj.optJSONArray("numbers") ?: continue
+        val nums = ArrayList<String>(numsArr.length())
+        for (j in 0 until numsArr.length()) {
+            val n = numsArr.optString(j).trim().take(64)
+            if (n.isNotBlank()) nums.add(n)
+        }
+        if (nums.isEmpty()) continue
+        val updatedAt = obj.optLong("updatedAt", 0L)
+        result.add(PendingIosContact(id = id, name = name, numbers = nums, updatedAt = updatedAt))
+    }
+    result
+}.getOrDefault(emptyList())
+
+/**
+ * Coalesces [incoming] into [existing] by matching `id` or normalized primary phone number,
+ * keeping the newest `updatedAt` and capping total queued items at [maxItems] newest entries.
+ */
+internal fun mergePendingIosContact(
+    existing: List<PendingIosContact>,
+    incoming: PendingIosContact,
+    normalize: (String) -> String = ContactResolver::normalize,
+    maxItems: Int = MAX_PENDING_IOS_CONTACTS,
+): List<PendingIosContact> {
+    val cleanId = incoming.id.trim().take(128)
+    val cleanName = incoming.name.trim().take(160)
+    val cleanNums = incoming.numbers.map { it.trim().take(64) }.filter { it.isNotBlank() }.distinct()
+    if (cleanId.isBlank() || cleanName.isBlank() || cleanNums.isEmpty()) return existing
+    val incomingPrimaryNorm = normalize(cleanNums.first())
+    val normalizedIncoming = PendingIosContact(
+        id = cleanId,
+        name = cleanName,
+        numbers = cleanNums,
+        updatedAt = incoming.updatedAt,
+    )
+
+    val retained = ArrayList<PendingIosContact>(existing.size + 1)
+    var winner = normalizedIncoming
+    for (item in existing) {
+        val itemPrimaryNorm = item.numbers.firstOrNull()?.let { normalize(it) }.orEmpty()
+        val sameContact = item.id == cleanId ||
+            (incomingPrimaryNorm.isNotBlank() && itemPrimaryNorm == incomingPrimaryNorm)
+        if (sameContact) {
+            if (item.updatedAt > winner.updatedAt) {
+                winner = item
+            }
+        } else {
+            retained.add(item)
+        }
+    }
+    retained.add(winner)
+    return if (retained.size <= maxItems) {
+        retained
+    } else {
+        retained.sortedByDescending { it.updatedAt }.take(maxItems).sortedBy { it.updatedAt }
+    }
+}
+
+/**
+ * Picks the prefix of [items] that fits within [maxItems] (<=25) and [maxBytes] (<12 KB) when
+ * serialized as a `contact_upsert` WebSocket frame.
+ */
+internal fun selectContactUpsertBatch(
+    syncId: String,
+    items: List<PendingIosContact>,
+    maxItems: Int = CONTACT_UPSERT_BATCH_LIMIT,
+    maxBytes: Int = CONTACT_UPSERT_MAX_FRAME_BYTES,
+): List<PendingIosContact> {
+    if (items.isEmpty() || maxItems <= 0) return emptyList()
+    val candidate = items.take(maxItems)
+    val chosen = ArrayList<PendingIosContact>(candidate.size)
+    val arr = JSONArray()
+    for (item in candidate) {
+        val obj = JSONObject()
+            .put("id", item.id)
+            .put("name", item.name)
+            .put("numbers", JSONArray(item.numbers))
+        arr.put(obj)
+        val probe = JSONObject()
+            .put("type", "contact_upsert")
+            .put("syncId", syncId)
+            .put("items", arr)
+        val sizeBytes = probe.toString().toByteArray(Charsets.UTF_8).size
+        if (sizeBytes >= maxBytes && chosen.isNotEmpty()) {
+            break
+        }
+        chosen.add(item)
+    }
+    return chosen
+}
+
+/** Builds a `contact_upsert` frame (<=25 items, <12 KB) for delivery to the paired iPhone. */
+internal fun buildContactUpsertFrame(syncId: String, items: List<PendingIosContact>): JSONObject {
+    val batch = selectContactUpsertBatch(syncId, items)
+    val arr = JSONArray()
+    for (item in batch) {
+        arr.put(
+            JSONObject()
+                .put("id", item.id)
+                .put("name", item.name)
+                .put("numbers", JSONArray(item.numbers))
+        )
+    }
+    return JSONObject()
+        .put("type", "contact_upsert")
+        .put("syncId", syncId)
+        .put("items", arr)
+}

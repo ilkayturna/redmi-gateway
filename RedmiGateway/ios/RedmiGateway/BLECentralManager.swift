@@ -1,5 +1,79 @@
 import CoreBluetooth
 import Foundation
+import UserNotifications
+
+/// Tracks consecutive BLE error 14 (`peerRemovedPairingInformation`) failures and 24 h alert cooldown.
+struct BLEPairingHealthTracker {
+    static let strikeThreshold = 3
+    static let cooldown: TimeInterval = 24 * 3600
+    static let kPairingNotifiedAt = "ble_pairing_alert_notified_at"
+    static let notificationId = "ble-pairing-broken"
+
+    private(set) var consecutiveError14 = 0
+
+    var isBroken: Bool { consecutiveError14 >= Self.strikeThreshold }
+
+    @discardableResult
+    mutating func recordConnectFailure(code: Int) -> Bool {
+        if code == CBError.Code.peerRemovedPairingInformation.rawValue {
+            consecutiveError14 += 1
+        } else if !isBroken {
+            consecutiveError14 = 0
+        }
+        return isBroken
+    }
+
+    mutating func reset() {
+        consecutiveError14 = 0
+    }
+
+    static func shouldNotify(lastNotifiedAt: Date?, now: Date = Date()) -> Bool {
+        guard let lastNotifiedAt else { return true }
+        return now.timeIntervalSince(lastNotifiedAt) >= cooldown
+    }
+}
+
+/// Shared 24 h rate-limited local alert for a broken iOS <-> Redmi Bluetooth pairing.
+@MainActor
+enum BLEPairingAlert {
+    static let identifier = BLEPairingHealthTracker.notificationId
+    static let title = "Bluetooth eşleşmesi bozuk"
+    static let body = "Ayarlar > Bluetooth > Redmi Note 8 > (i) > Bu Aygıtı Unut"
+
+    static func notifyIfCooldownElapsed(reason: String, now: Date = Date()) {
+        let defaults = UserDefaults.standard
+        let stored = defaults.double(forKey: BLEPairingHealthTracker.kPairingNotifiedAt)
+        let lastNotifiedAt = stored > 0 ? Date(timeIntervalSince1970: stored) : nil
+        guard BLEPairingHealthTracker.shouldNotify(lastNotifiedAt: lastNotifiedAt, now: now) else { return }
+        defaults.set(now.timeIntervalSince1970, forKey: BLEPairingHealthTracker.kPairingNotifiedAt)
+
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        content.interruptionLevel = .active
+        content.threadIdentifier = "health"
+        content.categoryIdentifier = Notifier.Category.health
+        content.userInfo = ["open": "health"]
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil)) { error in
+            let code = error.map { ($0 as NSError).code }
+            Task { @MainActor in
+                if let code {
+                    GatewayConnection.shared.log("BLE pairing-broken notification failed (\(code)) [\(reason)]")
+                } else {
+                    GatewayConnection.shared.log("BLE pairing-broken notification posted [\(reason)]")
+                }
+            }
+        }
+    }
+
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: BLEPairingHealthTracker.kPairingNotifiedAt)
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [identifier])
+        center.removeDeliveredNotifications(withIdentifiers: [identifier])
+    }
+}
 
 /// Call state carried over Bluetooth, opened with the pairing's Bluetooth key.
 struct BLECallState {
@@ -36,10 +110,13 @@ final class BLECentralManager: NSObject, ObservableObject {
     /// How long active BLE scanning runs when a known peripheral already has a pending OS connect.
     /// CoreBluetooth's pending connect completes at near-zero power once the Redmi is back in range.
     private static let knownPeripheralScanLimit: TimeInterval = 15
+    /// Backoff before retrying after repeated error 14 (`peerRemovedPairingInformation`) failures.
+    private static let pairingBrokenBackoff: TimeInterval = 30
 
     @Published private(set) var isBluetoothPoweredOn = false
     @Published private(set) var isConnected = false
     @Published private(set) var lastSeenDate: Date?
+    @Published private(set) var isPairingBroken = false
 
     var onEndpointHint: ((_ hosts: [String], _ port: Int, _ deviceId: String) -> Void)?
     var onStateUpdate: ((BLECallState) -> Void)?
@@ -61,6 +138,9 @@ final class BLECentralManager: NSObject, ObservableObject {
     private var stateFrames = BLEFrameAssembler()
     /// Stops active BLE scanning after a bounded window when a known peripheral already has a pending connect.
     private var scanTimeoutTask: Task<Void, Never>?
+    private var pairingHealth = BLEPairingHealthTracker()
+    private var pairingBackoffTask: Task<Void, Never>?
+    private var pairingBackoffUntil: Date?
 
     private let kGatewayId = "ble_paired_device_id"
     private let kPeripheral = "ble_peripheral_uuid"
@@ -82,6 +162,8 @@ final class BLECentralManager: NSObject, ObservableObject {
 
     /// Connects to the known Redmi (a pending connection that survives suspension) and scans.
     func start() {
+        if let until = pairingBackoffUntil, Date() < until { return }
+        cancelPairingBackoff()
         guard central.state == .poweredOn else { return }
         if peripheral == nil,
            let text = UserDefaults.standard.string(forKey: kPeripheral),
@@ -142,6 +224,7 @@ final class BLECentralManager: NSObject, ObservableObject {
 
     func forgetGateway() {
         cancelScanTimeout()
+        clearPairingBroken(reason: "gateway forgotten")
         gatewayId = nil
         UserDefaults.standard.removeObject(forKey: kPeripheral)
         if let peripheral { central.cancelPeripheralConnection(peripheral) }
@@ -150,6 +233,23 @@ final class BLECentralManager: NSObject, ObservableObject {
         deviceInfoChar = nil
         controlChar = nil
         isConnected = false
+    }
+
+    private func cancelPairingBackoff() {
+        pairingBackoffTask?.cancel()
+        pairingBackoffTask = nil
+        pairingBackoffUntil = nil
+    }
+
+    private func clearPairingBroken(reason: String) {
+        cancelPairingBackoff()
+        let wasTracked = isPairingBroken || pairingHealth.consecutiveError14 > 0
+        pairingHealth.reset()
+        isPairingBroken = false
+        BLEPairingAlert.clear()
+        if wasTracked {
+            GatewayConnection.shared.log("Bluetooth pairing health cleared (\(reason))")
+        }
     }
 
     private func scheduleScanTimeout() {
@@ -295,9 +395,11 @@ extension BLECentralManager: CBCentralManagerDelegate {
         Task { @MainActor in
             self.isBluetoothPoweredOn = central.state == .poweredOn
             if central.state == .poweredOn {
+                self.cancelPairingBackoff()
                 self.start()
             } else {
                 self.cancelScanTimeout()
+                self.cancelPairingBackoff()
                 self.isConnected = false
                 self.stateChar = nil
                 self.deviceInfoChar = nil
@@ -313,6 +415,7 @@ extension BLECentralManager: CBCentralManagerDelegate {
         let advertisedId = serviceData?[RedmiGatewayBLEConstants.serviceUUID].flatMap { String(data: $0, encoding: .utf8) }
         Task { @MainActor in
             self.lastSeenDate = Date()
+            if let until = self.pairingBackoffUntil, Date() < until { return }
             if let expected = self.gatewayId, let advertisedId, advertisedId != expected { return }
             guard self.peripheral == nil || self.peripheral?.state == .disconnected else { return }
             self.adopt(peripheral)
@@ -366,9 +469,26 @@ extension BLECentralManager: CBCentralManagerDelegate {
                     : ""
                 GatewayConnection.shared.log("Bluetooth connect failed: \(code)\(hint)")
             }
+            let broken = self.pairingHealth.recordConnectFailure(code: code)
             self.isConnected = false
             self.peripheral = nil
-            self.start()
+            if code == CBError.Code.peerRemovedPairingInformation.rawValue && broken {
+                self.isPairingBroken = true
+                BLEPairingAlert.notifyIfCooldownElapsed(reason: "error 14 x\(self.pairingHealth.consecutiveError14)")
+                self.cancelScanTimeout()
+                if self.central.isScanning { self.central.stopScan() }
+                self.cancelPairingBackoff()
+                self.pairingBackoffUntil = Date().addingTimeInterval(Self.pairingBrokenBackoff)
+                self.pairingBackoffTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(Self.pairingBrokenBackoff * 1_000_000_000))
+                    guard let self, !Task.isCancelled else { return }
+                    self.pairingBackoffTask = nil
+                    self.pairingBackoffUntil = nil
+                    self.start()
+                }
+            } else {
+                self.start()
+            }
         }
     }
 }
@@ -440,6 +560,9 @@ extension BLECentralManager: CBPeripheralDelegate {
         Task { @MainActor in
             if uuid == RedmiGatewayBLEConstants.charStateUUID {
                 GatewayConnection.shared.log("Bluetooth call-state updates \(notifying ? "on" : "off")\(error == nil ? "" : " (error)")")
+                if notifying && error == nil {
+                    self.clearPairingBroken(reason: "verified GATT state notifications")
+                }
             }
         }
     }

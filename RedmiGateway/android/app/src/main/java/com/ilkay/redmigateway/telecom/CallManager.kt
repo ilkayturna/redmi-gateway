@@ -558,6 +558,24 @@ object CallManager {
 
     val isMerging: Boolean get() = mergeInProgress()
 
+    /** First live non-waiting, non-conference-child call other than [currentCallId] (e.g. held call). */
+    @Synchronized
+    fun secondaryCallInfo(): CallInfo? {
+        val primaryId = currentCallId
+        return snapshot().firstOrNull { info ->
+            info.callId != primaryId && !info.waiting && info.parentId == null
+        }
+    }
+
+    /** Whether the current primary call declares Telecom CAPABILITY_HOLD. */
+    @Synchronized
+    fun canHoldCurrentCall(): Boolean {
+        val current = activeCall ?: return false
+        if (!isCallLive(current)) return false
+        val caps = runCatching { current.details?.callCapabilities ?: 0 }.getOrDefault(0)
+        return (caps and Call.Details.CAPABILITY_HOLD) != 0
+    }
+
     private fun selectPrimaryCall(): Call? {
         val liveCalls = calls.filter { isCallLive(it) && it !== waitingCall && it !== replacing && it !in discarded }
         if (liveCalls.isEmpty()) return null
@@ -1024,41 +1042,78 @@ object CallManager {
         }
     }
 
+    private fun isTopLevelMergeParticipant(call: Call): Boolean =
+        isCallLive(call) &&
+            call !== waitingCall &&
+            call !== replacing &&
+            call !in discarded &&
+            call.parent == null
+
+    @Synchronized
     fun canMerge(): Boolean {
+        if (isMerging) return false
         val current = activeCall ?: return false
+        val participants = calls.filter { isTopLevelMergeParticipant(it) }
+        val hasActive = participants.any { it.state == Call.STATE_ACTIVE }
+        val hasHolding = participants.any { it.state == Call.STATE_HOLDING }
+        if (!hasActive || !hasHolding) return false
         val details = current.details
         val hasMergeCap = details != null && (details.callCapabilities and Call.Details.CAPABILITY_MERGE_CONFERENCE) != 0
         if (hasMergeCap) return true
-        if (runCatching { current.conferenceableCalls.isNotEmpty() }.getOrDefault(false)) return true
-        val otherLiveCalls = calls.filter { it !== current && isCallLive(it) }
-        return otherLiveCalls.isNotEmpty()
+        if (runCatching { current.conferenceableCalls.any { it !== current && isTopLevelMergeParticipant(it) } }.getOrDefault(false)) return true
+        return participants.any { it !== current }
     }
 
+    @Synchronized
     fun merge(): Boolean {
+        if (isMerging) {
+            log("Cannot merge: merge already in progress")
+            return false
+        }
         val current = activeCall ?: return false
-        mergeRequestedAt = android.os.SystemClock.elapsedRealtime()
-        notifyStateChanged()
+        val participants = calls.filter { isTopLevelMergeParticipant(it) }
+        val hasActive = participants.any { it.state == Call.STATE_ACTIVE }
+        val hasHolding = participants.any { it.state == Call.STATE_HOLDING }
+        if (!hasActive || !hasHolding) {
+            log("Cannot merge: requires one active and one holding call")
+            return false
+        }
         val details = current.details
         val hasMergeCap = details != null && (details.callCapabilities and Call.Details.CAPABILITY_MERGE_CONFERENCE) != 0
-        if (hasMergeCap) {
-            log("Merging conference via mergeConference()")
-            runCatching { current.mergeConference() }
-            return true
+        val confCall = if (!hasMergeCap) {
+            runCatching { current.conferenceableCalls.firstOrNull { it !== current && isTopLevelMergeParticipant(it) } }.getOrNull()
+        } else null
+        val other = if (!hasMergeCap && confCall == null) {
+            participants.firstOrNull { it !== current }
+        } else null
+
+        if (!hasMergeCap && confCall == null && other == null) {
+            log("Cannot merge: no mergeable calls found")
+            return false
         }
-        val confCall = runCatching { current.conferenceableCalls.firstOrNull() }.getOrNull()
-        if (confCall != null) {
-            log("Merging call with conferenceable call via conference()")
-            runCatching { current.conference(confCall) }
-            return true
+
+        val ok = when {
+            hasMergeCap -> {
+                log("Merging conference via mergeConference()")
+                runCatching { current.mergeConference() }.isSuccess
+            }
+            confCall != null -> {
+                log("Merging call with conferenceable call via conference()")
+                runCatching { current.conference(confCall) }.isSuccess
+            }
+            else -> {
+                log("Merging call with other live call via conference()")
+                runCatching { current.conference(other!!) }.isSuccess
+            }
         }
-        val other = calls.firstOrNull { it !== current && isCallLive(it) }
-        if (other != null) {
-            log("Merging call with other live call via conference()")
-            runCatching { current.conference(other) }
-            return true
+        if (!ok) {
+            mergeRequestedAt = 0L
+            log("Cannot merge: Telecom conference call threw")
+            return false
         }
-        log("Cannot merge: no mergeable calls found")
-        return false
+        mergeRequestedAt = android.os.SystemClock.elapsedRealtime()
+        notifyStateChanged()
+        return true
     }
 
     fun getCall(callId: String): Call? {
@@ -1235,4 +1290,17 @@ object CallManager {
             else -> "idle"
         }
     }
+}
+
+/**
+ * Pure merge-eligibility check mirroring [CallManager.canMerge] on snapshot data:
+ * excludes waiting calls and conference children, requires `!isMerging` and at least one
+ * top-level active call plus one top-level holding call.
+ */
+internal fun canMergeSnapshot(calls: List<CallManager.CallInfo>, isMerging: Boolean): Boolean {
+    if (isMerging) return false
+    val topLevel = calls.filter { !it.waiting && it.parentId == null && it.state != "disconnected" && it.state != "idle" }
+    val hasActive = topLevel.any { it.state == "active" }
+    val hasHolding = topLevel.any { it.state == "holding" }
+    return hasActive && hasHolding
 }

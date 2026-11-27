@@ -112,7 +112,7 @@ object CallAudioRelay : CallManager.CallListener {
     // fast ("the sound jumps to the iPhone at once") while still checking both directions. Both
     // paths must still deliver this much continuous audio at the rate above before the Redmi's own
     // microphone and earpiece are muted.
-    private const val VERIFY_WINDOW_MS = 300L
+    internal const val VERIFY_WINDOW_MS = 200L
     private const val VERIFY_TIMEOUT_MS = 2_500L
     private const val MONITOR_INTERVAL_MS = 150L
     private const val IPHONE_SILENCE_LIMIT_MS = 1800L
@@ -135,8 +135,8 @@ object CallAudioRelay : CallManager.CallListener {
     // The iPhone streams within a second of answering. Waiting for a full one second window to
     // close delayed the cutover by up to 500 ms, so a partial window is read as a rate as soon as
     // it holds this much speech. The threshold above and the freshness rule are unchanged.
-    private const val ARRIVAL_WINDOW_MIN_MS = 240L
-    private const val ARRIVAL_WINDOW_MIN_FRAMES = 12
+    internal const val ARRIVAL_WINDOW_MIN_MS = 120L
+    internal const val ARRIVAL_WINDOW_MIN_FRAMES = 6
     /** Shortest gap between two event driven gate evaluations. */
     private const val GATE_KICK_MS = 60L
     /** How long a "take the audio" press stays valid while the iPhone has no control link. */

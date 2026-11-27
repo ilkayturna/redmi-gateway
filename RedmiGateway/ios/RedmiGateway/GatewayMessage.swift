@@ -99,6 +99,14 @@ struct RedmiHealth: Decodable, Equatable {
             case code, audioCritical, title, detail, fix
         }
 
+        init(code: String?, audioCritical: Bool, title: String?, detail: String?, fix: String?) {
+            self.code = code
+            self.audioCritical = audioCritical
+            self.title = title
+            self.detail = detail
+            self.fix = fix
+        }
+
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             code = try? container.decodeIfPresent(String.self, forKey: .code)
@@ -188,6 +196,14 @@ struct RedmiHealth: Decodable, Equatable {
     }
 
     var hasAudioCriticalProblem: Bool { problems.contains { $0.audioCritical } }
+
+    var hasBluetoothPairingProblem: Bool { problems.contains { $0.code == "bluetoothPairing" } }
+
+    /// Critical Redmi battery: 5 % or less and not charging.
+    var batteryCritical: Bool {
+        guard let level = battery?.level else { return false }
+        return level <= 5 && battery?.charging != true
+    }
 
     /// The band the Redmi warns about: 20 % or less and not charging.
     var batteryNeedsCharging: Bool {
@@ -363,4 +379,15 @@ struct ContactInfoMessage: Encodable {
         self.name = name
         self.requestId = requestId
     }
+}
+
+struct ContactUpsertItem: Decodable, Equatable {
+    let id: String
+    let name: String
+    let numbers: [String]
+}
+
+struct ContactUpsertMessage: Decodable {
+    let syncId: String
+    let items: [ContactUpsertItem]
 }

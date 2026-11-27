@@ -83,17 +83,24 @@ class CutoverDecisionTest {
 
     // Catches opening the audio path before there is any real evidence.
     @Test fun tooLittleAudioDoesNotOpenTheAudioPath() {
-        assertFalse(start(streamMs = 200))
-        assertFalse(start(streamFrames = 11))
+        assertFalse(start(streamMs = CallAudioRelay.ARRIVAL_WINDOW_MIN_MS - 1))
+        assertFalse(start(streamFrames = CallAudioRelay.ARRIVAL_WINDOW_MIN_FRAMES - 1))
         assertFalse(start(live = false))
         assertFalse(start(iphoneFresh = false))
     }
 
-    // The start boundary is exactly the configured evidence: 240 ms, 12 frames, 38 frames a second.
+    // Pins the Tier A tightened Android cutover constants (v2.0.28).
+    @Test fun tierACutoverConstantsArePinned() {
+        assertEquals(120L, CallAudioRelay.ARRIVAL_WINDOW_MIN_MS)
+        assertEquals(6, CallAudioRelay.ARRIVAL_WINDOW_MIN_FRAMES)
+        assertEquals(200L, CallAudioRelay.VERIFY_WINDOW_MS)
+    }
+
+    // The start boundary is exactly the configured evidence: 120 ms, 6 frames, 38 frames a second.
     @Test fun theStartBoundaryIsExactlyTheConfiguredEvidence() {
-        assertTrue(start(streamMs = 240, streamFrames = 12, recentRate = 38))
-        assertFalse(start(streamMs = 239, streamFrames = 12, recentRate = 38))
-        assertFalse(start(streamMs = 240, streamFrames = 11, recentRate = 38))
+        assertTrue(start(streamMs = 120, streamFrames = 6, recentRate = 38))
+        assertFalse(start(streamMs = 119, streamFrames = 6, recentRate = 38))
+        assertFalse(start(streamMs = 120, streamFrames = 5, recentRate = 38))
     }
 
     private fun start(
@@ -108,8 +115,8 @@ class CutoverDecisionTest {
         streamMs = streamMs,
         streamFrames = streamFrames,
         recentRate = recentRate,
-        minStreamMs = 240,
-        minFrames = 12,
+        minStreamMs = CallAudioRelay.ARRIVAL_WINDOW_MIN_MS,
+        minFrames = CallAudioRelay.ARRIVAL_WINDOW_MIN_FRAMES,
         minFramesPerSecond = 38
     )
 
@@ -131,8 +138,8 @@ class CutoverDecisionTest {
             blocker() to true,
             blocker(live = false) to false,
             blocker(iphoneFresh = false) to false,
-            blocker(streamMs = 239) to false,
-            blocker(streamFrames = 11) to false,
+            blocker(streamMs = CallAudioRelay.ARRIVAL_WINDOW_MIN_MS - 1) to false,
+            blocker(streamFrames = CallAudioRelay.ARRIVAL_WINDOW_MIN_FRAMES - 1) to false,
             blocker(recentRate = 37) to false
         )
         for ((reason, expected) in cases) {
@@ -152,8 +159,8 @@ class CutoverDecisionTest {
         streamMs = streamMs,
         streamFrames = streamFrames,
         recentRate = recentRate,
-        minStreamMs = 240,
-        minFrames = 12,
+        minStreamMs = CallAudioRelay.ARRIVAL_WINDOW_MIN_MS,
+        minFrames = CallAudioRelay.ARRIVAL_WINDOW_MIN_FRAMES,
         minFramesPerSecond = 38
     )
 }

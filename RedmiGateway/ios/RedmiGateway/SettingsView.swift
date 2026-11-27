@@ -219,6 +219,15 @@ struct SettingsView: View {
 /// ROM and updater are read here; RedmiHealthBanner points here when something needs action.
 struct RedmiStatusSection: View {
     @ObservedObject private var connection = GatewayConnection.shared
+    @ObservedObject private var ble = BLECentralManager.shared
+
+    private static let localBlePairingProblem = RedmiHealth.Problem(
+        code: "bluetoothPairing",
+        audioCritical: false,
+        title: "Bluetooth eşleşmesi bozuk",
+        detail: "Bu iPhone, Redmi'nin artık tanımadığı bir Bluetooth eşleşmesini tutuyor.",
+        fix: "Ayarlar > Bluetooth > Redmi Note 8 > (i) > Bu Aygıtı Unut"
+    )
 
     var body: some View {
         Section(header: Text("Redmi durumu"),
@@ -226,6 +235,9 @@ struct RedmiStatusSection: View {
             if let health = connection.redmiHealth {
                 rows(for: health)
             } else {
+                if ble.isPairingBroken {
+                    RedmiProblemRow(problem: Self.localBlePairingProblem)
+                }
                 Text("Redmi henüz durum bildirmedi. Redmi uygulaması güncellenince sorunlar, pil ve ROM burada görünür.")
                     .font(.footnote)
                     .foregroundColor(.secondary)
@@ -236,15 +248,17 @@ struct RedmiStatusSection: View {
 
     @ViewBuilder
     private func rows(for health: RedmiHealth) -> some View {
-        if health.problems.isEmpty {
+        let problems = health.problems + ((ble.isPairingBroken && !health.hasBluetoothPairingProblem)
+            ? [Self.localBlePairingProblem] : [])
+        if problems.isEmpty {
             LabeledRow(title: "Sorun", value: "Yok", valueColor: .green)
         } else {
-            ForEach(Array(health.problems.enumerated()), id: \.offset) { _, problem in
+            ForEach(Array(problems.enumerated()), id: \.offset) { _, problem in
                 RedmiProblemRow(problem: problem)
             }
         }
         LabeledRow(title: "Pil", value: batteryText(health),
-                   valueColor: health.batteryNeedsCharging ? .orange : .secondary)
+                   valueColor: health.batteryCritical ? .red : (health.batteryNeedsCharging ? .orange : .secondary))
         LabeledRow(title: "ROM", value: health.romDisplay ?? "Bilinmiyor")
         if let changed = health.romChangedAt {
             LabeledRow(title: "ROM değişimi", value: changed.formatted(date: .abbreviated, time: .shortened))

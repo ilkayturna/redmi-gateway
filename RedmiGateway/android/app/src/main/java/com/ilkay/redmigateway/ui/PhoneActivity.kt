@@ -1873,7 +1873,8 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
     }
 
     private fun saveContactNow(name: String, number: String, existingRawContactId: Long?, originalNumber: String) {
-        ContactResolver.saveLocalContact(this, name, number)
+        ContactResolver.saveLocalContact(this, name, number, originalNumber)
+        ContactResolver.enqueuePendingIosContact(this, name, listOf(number))
         if (!has(Manifest.permission.WRITE_CONTACTS)) {
             requestPermissionsIfNeeded()
             refreshPhoneData()

@@ -83,9 +83,13 @@ object ApnsSender {
         com.ilkay.redmigateway.service.IPhoneReachability.changed()
     }
 
-    fun setAlertToken(token: String) {
-        if (!token.matches(Regex("^[0-9a-f]{32,200}$"))) return
+    /** Stores the iPhone's ordinary alert token; returns true when newly registered or changed. */
+    fun setAlertToken(token: String): Boolean {
+        if (!token.matches(Regex("^[0-9a-f]{32,200}$"))) return false
+        val previous = prefs.getString(KEY_ALERT_TOKEN, null)
+        if (previous == token) return false
         prefs.edit().putString(KEY_ALERT_TOKEN, token).apply()
+        return true
     }
 
     fun clearDeviceToken() {

@@ -62,6 +62,7 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
     private var isMuted = false
     private var currentTrackedCallId: String? = null
     private var lastResolvedNumber: String? = null
+    private var lastHeldNumber: String? = null
     private var activeSinceMillis = 0L
     private val durationHandler = Handler(Looper.getMainLooper())
     private val proximityRenew = Runnable { updateProximityLock() }
@@ -422,17 +423,28 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
         }
     }
 
-    /** A second call is ringing during this one: decline it, or end this call and answer it. */
+    /** A second call is ringing during this one: hold & accept, decline, or end this call and answer. */
     private fun showWaiting(callId: String?, number: String?) {
         if (callId == null) {
             binding.waitingCard.visibility = View.GONE
+            updateAvatarSize()
             return
         }
         val cached = ContactResolver.getCached(number)
         binding.waitingTitle.text = "Bekleyen arama: ${cached ?: number?.takeIf { it.isNotBlank() } ?: "Gizli numara"}"
         binding.waitingCard.visibility = View.VISIBLE
+        updateAvatarSize()
+
+        val canHold = CallManager.canHoldCurrentCall()
+        binding.waitingHoldAndAnswer.isEnabled = canHold
+        binding.waitingHoldAndAnswer.alpha = if (canHold) 1f else 0.45f
+        binding.waitingHoldAndAnswer.setOnClickListener {
+            if (!CallManager.answer(callId, holdCurrent = true)) {
+                Toast.makeText(this, "Mevcut arama bekletilemiyor", Toast.LENGTH_SHORT).show()
+            }
+        }
         binding.waitingReject.setOnClickListener { CallManager.rejectWaiting() }
-        binding.waitingAnswer.setOnClickListener { CallManager.answer(callId) }
+        binding.waitingAnswer.setOnClickListener { CallManager.answer(callId, holdCurrent = false) }
 
         if (cached == null && !number.isNullOrBlank()) {
             GatewayWebSocketServer.requestContactResolution(number)
@@ -453,6 +465,89 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
                     }
                 }.start()
             }
+        }
+    }
+
+    /** Shows the held/secondary call banner with Swap, Merge, and Hangup controls. */
+    private fun updateHeldCallCard() {
+        val secondary = CallManager.secondaryCallInfo()
+        if (secondary == null) {
+            binding.heldCallCard.visibility = View.GONE
+            lastHeldNumber = null
+            updateAvatarSize()
+            return
+        }
+        binding.heldCallCard.visibility = View.VISIBLE
+        updateAvatarSize()
+
+        val secNumber = secondary.number
+        val cached = ContactResolver.getCached(secNumber)
+        val display = cached ?: secNumber?.takeIf { it.isNotBlank() } ?: "Gizli numara"
+        val prefix = if (secondary.state == "holding") "Beklemede" else "Diğer arama"
+        binding.heldCallTitle.text = "$prefix: $display"
+
+        if (cached == null && !secNumber.isNullOrBlank() && secNumber != lastHeldNumber) {
+            lastHeldNumber = secNumber
+            GatewayWebSocketServer.requestContactResolution(secNumber)
+            if (checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
+                val targetId = secondary.callId
+                Thread {
+                    val name = runCatching {
+                        val lookup = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(secNumber))
+                        contentResolver.query(lookup, arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null)?.use { c ->
+                            if (c.moveToFirst()) c.getString(0) else null
+                        }
+                    }.getOrNull()
+                    if (!name.isNullOrBlank()) {
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            val currentSec = CallManager.secondaryCallInfo()
+                            if (currentSec?.callId == targetId) {
+                                val curPrefix = if (currentSec.state == "holding") "Beklemede" else "Diğer arama"
+                                binding.heldCallTitle.text = "$curPrefix: $name"
+                            }
+                        }
+                    }
+                }.start()
+            }
+        }
+
+        val merging = CallManager.isMerging
+        val primaryState = CallManager.currentCallState
+        val hasActiveAndHolding = (primaryState == "active" && secondary.state == "holding") ||
+            (primaryState == "holding" && secondary.state == "active")
+        val canMerge = CallManager.canMerge()
+
+        binding.heldCallMergingText.visibility = if (merging) View.VISIBLE else View.GONE
+
+        val canSwap = hasActiveAndHolding && !merging
+        binding.swapCallsButton.isEnabled = canSwap
+        binding.swapCallsButton.alpha = if (canSwap) 1f else 0.45f
+
+        binding.mergeCallsButton.visibility = if (canMerge || merging) View.VISIBLE else View.GONE
+        val mergeEnabled = hasActiveAndHolding && canMerge && !merging
+        binding.mergeCallsButton.isEnabled = mergeEnabled
+        binding.mergeCallsButton.alpha = if (mergeEnabled) 1f else 0.45f
+
+        binding.heldCallHangup.isEnabled = !merging
+        binding.heldCallHangup.alpha = if (!merging) 1f else 0.45f
+
+        binding.swapCallsButton.setOnClickListener { CallManager.swap() }
+        binding.mergeCallsButton.setOnClickListener { CallManager.merge() }
+        binding.heldCallHangup.setOnClickListener { CallManager.hangup(secondary.callId) }
+    }
+
+    /** Shrinks the hero avatar from 112dp to 76dp while a waiting or held card is visible so nothing clips. */
+    private fun updateAvatarSize() {
+        val compact = binding.waitingCard.visibility == View.VISIBLE || binding.heldCallCard.visibility == View.VISIBLE
+        val dp = if (compact) 76 else 112
+        val px = (dp * resources.displayMetrics.density).toInt()
+        val lp = binding.avatarContainer.layoutParams
+        if (lp.width != px || lp.height != px) {
+            lp.width = px
+            lp.height = px
+            binding.avatarContainer.layoutParams = lp
+            binding.avatarContainer.radius = px / 2f
         }
     }
 
@@ -589,6 +684,7 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
             }
             val isConf = CallManager.isConference
             if (isConf) {
+                lastResolvedNumber = null
                 binding.contactName.visibility = View.VISIBLE
                 binding.contactName.text = "Konferans Görüşme"
                 val summary = CallManager.getConferenceParticipantSummary()
@@ -647,6 +743,12 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
 
             updateAudioCard(CallAudioRelay.owner)
             updateSpeakerLabel()
+            updateHeldCallCard()
+            if (binding.waitingCard.visibility == View.VISIBLE) {
+                val canHold = CallManager.canHoldCurrentCall()
+                binding.waitingHoldAndAnswer.isEnabled = canHold
+                binding.waitingHoldAndAnswer.alpha = if (canHold) 1f else 0.45f
+            }
 
             binding.help.text = when {
                 isConf -> "Konferans görüşmesini bu telefondan da sonlandırabilirsin."
@@ -672,6 +774,12 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
             val waitingNum = CallManager.waitingNumber
             if (waitingNum != null && ContactResolver.normalize(waitingNum) == normalizedTarget) {
                 binding.waitingTitle.text = "Bekleyen arama: $name"
+            }
+            val secondary = CallManager.secondaryCallInfo()
+            val secNum = secondary?.number
+            if (secNum != null && ContactResolver.normalize(secNum) == normalizedTarget) {
+                val prefix = if (secondary.state == "holding") "Beklemede" else "Diğer arama"
+                binding.heldCallTitle.text = "$prefix: $name"
             }
         }
     }

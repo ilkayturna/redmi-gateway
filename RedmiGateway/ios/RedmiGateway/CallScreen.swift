@@ -19,6 +19,7 @@ struct CallScreen: View {
                 }
                 .onChange(of: call.state) { _ in updateProximity(call: connection.currentCall) }
                 .onAppear {
+                    AudioEngine.shared.syncRouteState()
                     muted = AudioEngine.shared.isMuted
                     speaker = AudioEngine.shared.isSpeakerEnabled
                     updateProximity(call: call)
@@ -27,6 +28,11 @@ struct CallScreen: View {
                 // on appear and could show an open microphone that was muted.
                 .onReceive(NotificationCenter.default.publisher(for: AudioEngine.muteChanged)) { _ in
                     muted = AudioEngine.shared.isMuted
+                }
+                // Route changes from CallKit, AirPods, Bluetooth HFP or CarPlay keep speaker and proximity synced.
+                .onReceive(NotificationCenter.default.publisher(for: AudioEngine.routeChanged)) { _ in
+                    speaker = AudioEngine.shared.isSpeakerEnabled
+                    updateProximity(call: connection.currentCall)
                 }
                 .onDisappear { UIDevice.current.isProximityMonitoringEnabled = false }
         } else {
@@ -214,7 +220,8 @@ struct CallScreen: View {
 
     private func updateProximity(call: GSMCall?) {
         UIDevice.current.isProximityMonitoringEnabled =
-            call?.state == .active && connection.audioLocation == .iphone && !speaker
+            call?.state == .active && connection.audioLocation == .iphone
+            && !speaker && !AudioEngine.shared.isExternalRouteActive
     }
 }
 

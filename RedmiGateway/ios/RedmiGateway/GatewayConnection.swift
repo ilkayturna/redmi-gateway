@@ -1,6 +1,7 @@
 import AVFoundation
 import CallKit
 import Combine
+import Contacts
 import CoreLocation
 import Foundation
 import Network
@@ -839,6 +840,10 @@ public final class GatewayConnection: ObservableObject {
                 if let name { reply["name"] = name }
                 if let requestId = request.requestId { reply["requestId"] = requestId }
                 send(reply)
+            }
+        case "contact_upsert":
+            if let upsert = decode(ContactUpsertMessage.self, data) {
+                handleContactUpsert(upsert)
             }
         case "error":
             if let error = decode(ErrorMessage.self, data) {
@@ -2447,6 +2452,70 @@ public final class GatewayConnection: ObservableObject {
         contactsSyncAckTask?.cancel()
         contactsSyncAckTask = nil
         contactsSyncState = nil
+    }
+
+    // MARK: - Contact upsert (Redmi -> iPhone)
+
+    private func handleContactUpsert(_ message: ContactUpsertMessage) {
+        guard !isRemoteLink else {
+            log("Contact upsert ignored over remote link (syncId=\(message.syncId))")
+            send([
+                "type": "ack",
+                "action": "contact_upsert",
+                "syncId": message.syncId,
+                "success": false,
+                "error": "remote_link"
+            ])
+            return
+        }
+        guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else {
+            log("Contact upsert refused: contacts not authorized (syncId=\(message.syncId))")
+            send([
+                "type": "ack",
+                "action": "contact_upsert",
+                "syncId": message.syncId,
+                "success": false,
+                "error": "not_authorized"
+            ])
+            return
+        }
+        let gatewayId = pairing?.gatewayId
+        let currentContacts = PhoneContactDirectory.shared.contacts
+        let wasInSync: Bool
+        if let gatewayId, !currentContacts.isEmpty {
+            wasInSync = Self.contactsDigest(for: currentContacts) == lastSyncedContactsDigest(for: gatewayId)
+        } else {
+            wasInSync = false
+        }
+        Task { @MainActor [weak self] in
+            let result = await PhoneContactDirectory.shared.importFromRedmi(message.items)
+            guard let self else { return }
+            switch result {
+            case .success(let outcome):
+                if outcome.added > 0 {
+                    let updated = await PhoneContactDirectory.shared.refreshAndReturnContacts()
+                    if wasInSync, let gatewayId, !updated.isEmpty {
+                        self.setLastSyncedContactsDigest(Self.contactsDigest(for: updated), for: gatewayId)
+                    }
+                }
+                self.log("Contact upsert applied: added=\(outcome.added) skipped=\(outcome.skipped) (syncId=\(message.syncId))")
+                self.send([
+                    "type": "ack",
+                    "action": "contact_upsert",
+                    "syncId": message.syncId,
+                    "success": true
+                ])
+            case .failure(let error):
+                self.log("Contact upsert failed: \(error.localizedDescription) (syncId=\(message.syncId))")
+                self.send([
+                    "type": "ack",
+                    "action": "contact_upsert",
+                    "syncId": message.syncId,
+                    "success": false,
+                    "error": "save_failed"
+                ])
+            }
+        }
     }
 
     /// Deterministic 16-hex SHA-256 digest of sorted `(name, normalizedNumbers)`.

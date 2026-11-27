@@ -14,6 +14,7 @@ import android.telecom.TelecomManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.ilkay.redmigateway.journal.DiagnosticsLog
+import com.ilkay.redmigateway.push.HEALTH_THREAD_ID
 import com.ilkay.redmigateway.push.PushNotifier
 import com.ilkay.redmigateway.server.DiagnosticsReport
 import com.ilkay.redmigateway.server.HealthBus
@@ -62,6 +63,11 @@ object HealthReporter {
     private const val PREFS = "gateway_health"
     /** The audio-critical codes the iPhone was last alerted about through Apple. */
     private const val KEY_ALERTED = "alerted_critical_codes"
+    /** Last battery alert level accepted by APNs (NONE / LOW_15 / CRITICAL_5). */
+    private const val KEY_BATTERY_ALERT = "alerted_battery_level"
+    internal const val BATTERY_ALERT_COLLAPSE_ID = "redmi-battery"
+    internal const val VENDOR_FIX_COLLAPSE_ID = "redmi-vendor-fix"
+    internal const val BATTERY_ALERT_LIFETIME_SECONDS = 2L * 3600
     /** The ROM's OTA updater (LineageOS based /e/OS). Listed under <queries> in the manifest. */
     const val UPDATER_PACKAGE = "org.lineageos.updater"
     private const val ADB_WIFI_SETTING = "adb_wifi_enabled"
@@ -72,6 +78,7 @@ object HealthReporter {
     private var lastLoggedCritical: String? = null
     private var lastAlertBlocker: String? = null
     @Volatile private var alertInFlight: String? = null
+    @Volatile private var batteryAlertInFlight: BatteryAlertLevel? = null
 
     fun problems(context: Context): List<HealthProblem> {
         val telecom = context.getSystemService(TelecomManager::class.java)
@@ -104,7 +111,7 @@ object HealthReporter {
         val battery = readBattery(context)
         val updater = readUpdater(context)
         val snapshot = healthSnapshot(now, problems, rom, battery, updater, readAdbWifi(context))
-        val key = healthChangeKey(problems.map { it.code }, rom.build, updater, battery?.band)
+        val key = healthChangeKey(problems.map { it.code }, rom.build, updater, battery?.band, batteryAlertKey(battery))
         if (HealthBus.publish(snapshot, key)) {
             Log.i(TAG, "Health changed ($reason): $key")
             DiagnosticsLog.record("Health", "changed ($reason): $key")
@@ -112,6 +119,12 @@ object HealthReporter {
         val critical = HealthCheck.audioCritical(problems)
         showOnRedmi(context, critical, rom, now)
         alertIPhone(context, critical, rom, now)
+        alertBatteryIPhone(context, battery)
+    }
+
+    /** Fast-path called from passive ACTION_BATTERY_CHANGED with zero extra wakeups. */
+    fun onBatteryChanged(context: Context, battery: RedmiBattery?) {
+        alertBatteryIPhone(context, battery)
     }
 
     /** The Redmi's own row: posted silently while call audio is broken, removed once it is back. */
@@ -181,7 +194,12 @@ object HealthReporter {
         val joined = codes.joinToString(",")
         if (alertInFlight == joined) return
         alertInFlight = joined
-        val sent = PushNotifier.pushHealth("Redmi: iPhone sesi çalışmaz", healthAlertBody(critical, rom, now)) { problem ->
+        val collapseId = healthCollapseId(codes)
+        val sent = PushNotifier.pushHealth(
+            title = "Redmi: iPhone sesi çalışmaz",
+            body = healthAlertBody(critical, rom, now),
+            collapseId = collapseId,
+        ) { problem ->
             alertInFlight = null
             if (problem == null) {
                 prefs.edit().putString(KEY_ALERTED, joined).apply()
@@ -199,6 +217,64 @@ object HealthReporter {
             }
         } else {
             lastAlertBlocker = null
+        }
+    }
+
+    /**
+     * Proactive Redmi low-battery Apple alert with hysteresis (<=15% warn, <=5% critical, !charging).
+     * Persists the alerted level only after APNs accepts the push so an offline/missing-token attempt
+     * retries cleanly on the next battery event or health evaluation.
+     */
+    private fun alertBatteryIPhone(context: Context, battery: RedmiBattery?) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val current = runCatching {
+            BatteryAlertLevel.valueOf(prefs.getString(KEY_BATTERY_ALERT, null) ?: BatteryAlertLevel.NONE.name)
+        }.getOrDefault(BatteryAlertLevel.NONE)
+        when (val action = nextBatteryAlertStep(current, battery)) {
+            BatteryAlertAction.NOTHING -> return
+            BatteryAlertAction.FORGET -> {
+                batteryAlertInFlight = null
+                prefs.edit().remove(KEY_BATTERY_ALERT).apply()
+                return
+            }
+            is BatteryAlertAction.SILENT_SET -> {
+                if (batteryAlertInFlight == BatteryAlertLevel.CRITICAL_5) batteryAlertInFlight = null
+                prefs.edit().putString(KEY_BATTERY_ALERT, action.level.name).apply()
+                return
+            }
+            BatteryAlertAction.SEND_LOW, BatteryAlertAction.SEND_CRITICAL -> {
+                val targetLevel = if (action == BatteryAlertAction.SEND_CRITICAL) {
+                    BatteryAlertLevel.CRITICAL_5
+                } else {
+                    BatteryAlertLevel.LOW_15
+                }
+                if (batteryAlertInFlight == targetLevel) return
+                val pct = battery?.level ?: return
+                batteryAlertInFlight = targetLevel
+                val title = if (targetLevel == BatteryAlertLevel.CRITICAL_5) {
+                    "Redmi pili kritik"
+                } else {
+                    "Redmi pili düşük"
+                }
+                val body = batteryAlertBody(targetLevel, pct)
+                val sent = PushNotifier.pushHealth(
+                    title = title,
+                    body = body,
+                    collapseId = BATTERY_ALERT_COLLAPSE_ID,
+                    lifetimeSeconds = BATTERY_ALERT_LIFETIME_SECONDS,
+                ) { problem ->
+                    if (batteryAlertInFlight == targetLevel) batteryAlertInFlight = null
+                    if (problem == null) {
+                        prefs.edit().putString(KEY_BATTERY_ALERT, targetLevel.name).apply()
+                        DiagnosticsLog.record("Health", "Battery Apple alert accepted: ${targetLevel.name} ($pct%)")
+                    } else {
+                        Log.w(TAG, "Battery alert (${targetLevel.name}) not accepted: $problem")
+                    }
+                }
+                if (!sent) {
+                    if (batteryAlertInFlight == targetLevel) batteryAlertInFlight = null
+                }
+            }
         }
     }
 
@@ -290,14 +366,21 @@ internal fun redmiBattery(level: Int, scale: Int, plugged: Int, status: Int): Re
  * the updater state and the battery band. The level, the time and adbWifi change too often or
  * matter too little to wake anyone (HealthBus).
  */
-internal fun healthChangeKey(problemCodes: List<String>, romBuild: String, updater: UpdaterState?, batteryBand: String?): String {
+internal fun healthChangeKey(
+    problemCodes: List<String>,
+    romBuild: String,
+    updater: UpdaterState?,
+    batteryBand: String?,
+    batteryAlert: String? = null,
+): String {
     val updaterKey = when {
         updater == null -> "unknown"
         !updater.present -> "absent"
         updater.enabled -> "enabled"
         else -> "disabled"
     }
-    return "problems=${problemCodes.joinToString(",")}|rom=$romBuild|updater=$updaterKey|battery=${batteryBand ?: "unknown"}"
+    val base = "problems=${problemCodes.joinToString(",")}|rom=$romBuild|updater=$updaterKey|battery=${batteryBand ?: "unknown"}"
+    return if (batteryAlert != null) "$base|batteryAlert=$batteryAlert" else base
 }
 
 /** The `health` frame (docs/WAVE1-CONTRACT.md section 4). Unknown parts are left out, never guessed. */
@@ -362,4 +445,64 @@ internal fun healthAlertStep(alerted: String?, current: List<String>): HealthAle
         current.toSet() == before -> HealthAlertStep.NOTHING
         else -> HealthAlertStep.REMEMBER
     }
+}
+
+/** Distinct APNs collapse-id so vendor-fix and battery alerts never overwrite each other. */
+internal fun healthCollapseId(codes: List<String>): String =
+    if (HealthCheck.VENDOR_FIX in codes) HealthReporter.VENDOR_FIX_COLLAPSE_ID else HEALTH_THREAD_ID
+
+internal enum class BatteryAlertLevel { NONE, LOW_15, CRITICAL_5 }
+
+internal sealed class BatteryAlertAction {
+    object NOTHING : BatteryAlertAction()
+    object FORGET : BatteryAlertAction()
+    data class SILENT_SET(val level: BatteryAlertLevel) : BatteryAlertAction()
+    object SEND_LOW : BatteryAlertAction()
+    object SEND_CRITICAL : BatteryAlertAction()
+}
+
+/**
+ * Pure hysteresis state machine for Redmi low-battery Apple alerts:
+ * - charging -> FORGET (if alerted)
+ * - <=5% -> SEND_CRITICAL (if not already CRITICAL_5)
+ * - 6..11% -> SEND_LOW if NONE, else NOTHING (holds LOW_15 or CRITICAL_5 latch)
+ * - 12..15% -> SEND_LOW if NONE, SILENT_SET(LOW_15) if CRITICAL_5, else NOTHING
+ * - 16..21% -> SILENT_SET(LOW_15) if CRITICAL_5, else NOTHING (holds LOW_15 latch until >=22%)
+ * - >=22% -> FORGET (if alerted)
+ */
+internal fun nextBatteryAlertStep(current: BatteryAlertLevel, battery: RedmiBattery?): BatteryAlertAction {
+    if (battery == null || battery.level < 0) return BatteryAlertAction.NOTHING
+    if (battery.charging) {
+        return if (current != BatteryAlertLevel.NONE) BatteryAlertAction.FORGET else BatteryAlertAction.NOTHING
+    }
+    return when (battery.level) {
+        in 0..5 -> if (current != BatteryAlertLevel.CRITICAL_5) BatteryAlertAction.SEND_CRITICAL else BatteryAlertAction.NOTHING
+        in 6..11 -> if (current == BatteryAlertLevel.NONE) BatteryAlertAction.SEND_LOW else BatteryAlertAction.NOTHING
+        in 12..15 -> when (current) {
+            BatteryAlertLevel.NONE -> BatteryAlertAction.SEND_LOW
+            BatteryAlertLevel.CRITICAL_5 -> BatteryAlertAction.SILENT_SET(BatteryAlertLevel.LOW_15)
+            BatteryAlertLevel.LOW_15 -> BatteryAlertAction.NOTHING
+        }
+        in 16..21 -> if (current == BatteryAlertLevel.CRITICAL_5) {
+            BatteryAlertAction.SILENT_SET(BatteryAlertLevel.LOW_15)
+        } else {
+            BatteryAlertAction.NOTHING
+        }
+        else -> if (current != BatteryAlertLevel.NONE) BatteryAlertAction.FORGET else BatteryAlertAction.NOTHING
+    }
+}
+
+/** Sub-band key for [healthChangeKey] so WS health snapshots push live % at 15% and 5% crossings. */
+internal fun batteryAlertKey(battery: RedmiBattery?): String? = when {
+    battery == null || battery.charging || battery.level < 0 -> null
+    battery.level <= 5 -> "critical5"
+    battery.level <= 15 -> "low15"
+    else -> null
+}
+
+/** Clear Turkish APNs body for Redmi low/critical battery alerts. */
+internal fun batteryAlertBody(level: BatteryAlertLevel, percent: Int): String = when (level) {
+    BatteryAlertLevel.CRITICAL_5 -> "Redmi pili kritik (%$percent) — hemen şarja tak!"
+    BatteryAlertLevel.LOW_15 -> "Redmi pili %$percent — kapanmadan şarja tak"
+    BatteryAlertLevel.NONE -> "Redmi pili %$percent"
 }

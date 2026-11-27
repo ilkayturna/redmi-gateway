@@ -14,6 +14,12 @@ final class AudioEngine {
     /// Posted on the main queue whenever the microphone mute changes, whoever changed it: the app's
     /// button, CallKit's own screen, AirPods or the watch. The call screen follows it.
     static let muteChanged = Notification.Name("AudioEngine.muteChanged")
+    /// Posted on the main queue whenever the active audio output route (speaker / external) changes.
+    static let routeChanged = Notification.Name("AudioEngine.routeChanged")
+    private static let sessionCategoryOptions: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothHFP]
+    private static let externalAudioPorts: Set<AVAudioSession.Port> = [
+        .bluetoothHFP, .bluetoothLE, .bluetoothA2DP, .carAudio, .headphones, .usbAudio
+    ]
 
     /// Technical events for the diagnostics log; never shown as call UI.
     var onLog: ((String) -> Void)?
@@ -109,12 +115,20 @@ final class AudioEngine {
 
     // main queue state
     private var tapInstalled = false
+    private var installedInputSampleRate: Double = 0
     private var running = false
     private var isInterrupted = false
+    private var userRequestedSpeaker = false
+    private var lastExternalRouteActive = false
     private var lastRecoveryRequest = Date.distantPast
+    private var recoveryWorkItem: DispatchWorkItem?
+    private var pendingRecoveryReason: String?
+    private var lastDidActivateAt = Date.distantPast
+    private var interruptionVerifyWorkItem: DispatchWorkItem?
     private(set) var isSessionPrepared = false
     /// The one start that is waiting for the input node to report a format; see start().
     private var formatWait: (host: String, port: UInt16, session: UInt32, key: Data, force: Bool)?
+    private var formatWaitWorkItem: DispatchWorkItem?
     /// Bounded wait for the engine's first render cycle before player.play(); see start().
     private var playerStartWait: DispatchWorkItem?
     /// True while a start waits for this iPhone's microphone; asking the Redmi again cannot help then.
@@ -122,32 +136,52 @@ final class AudioEngine {
     /// The Swift flag can outlive the actual engine: an audio-route change stops AVAudioEngine
     /// without touching `running`. Callers asking "is audio flowing?" must see the real state.
     var isRunning: Bool { running && engine.isRunning }
+    /// True when audio is routed to AirPods, Bluetooth headset, CarPlay, wired headphones or USB.
+    var isExternalRouteActive: Bool { hasExternalAudioOutput() }
 
     private init() {
         engine.attach(player)
         let center = NotificationCenter.default
         center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
-            self?.requestRecovery("audio hardware changed")
+            guard let self else { return }
+            guard self.running else {
+                self.log("Audio engine config changed while stopped; ignored")
+                return
+            }
+            let currentSr = self.engine.inputNode.outputFormat(forBus: 0).sampleRate
+            let sinceStart = Date().timeIntervalSince(self.lastStartCompletedAt)
+            if self.isRunning, sinceStart < 1.5,
+               self.installedInputSampleRate > 0, currentSr == self.installedInputSampleRate {
+                self.log("Audio engine config changed \(Int(sinceStart * 1000)) ms after start; running at \(Int(currentSr)) Hz, no rebuild")
+                return
+            }
+            self.requestRecovery("audio hardware changed (sr=\(Int(currentSr)) installed=\(Int(self.installedInputSampleRate)))")
         }
         center.addObserver(forName: AVAudioSession.routeChangeNotification,
                            object: AVAudioSession.sharedInstance(), queue: .main) { [weak self] notification in
             guard let self,
                   let value = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   let reason = AVAudioSession.RouteChangeReason(rawValue: value) else { return }
+            self.syncSpeakerFromCurrentRoute(reason: "route change \(value)", routeReason: reason)
+            guard self.running else { return }
+            let currentSr = self.engine.inputNode.outputFormat(forBus: 0).sampleRate
+            let rateMismatched = self.installedInputSampleRate > 0 && currentSr > 0
+                && currentSr != self.installedInputSampleRate
             switch reason {
-            case .routeConfigurationChange where self.isRunning
+            case .routeConfigurationChange where self.isRunning && !rateMismatched
                 && Date().timeIntervalSince(self.lastStartCompletedAt) < 1.5:
                 // Switching voice processing on and starting the engine reconfigure the route
                 // themselves. The rebuild this used to trigger 0.3 s later cut the fresh stream in
                 // every call start on 29.10.2026 (19:20: the Redmi's gate waited 903 ms instead of
                 // ~300). The engine is running on the new route; a dead tap still triggers the
-                // microphone watchdog, and a stopped engine still rebuilds below.
-                self.log("Audio route reconfigured by the engine start; running, no rebuild")
+                // microphone watchdog, and a stopped engine or rate change still rebuilds below.
+                self.log("Audio route reconfigured by the engine start; running at \(Int(currentSr)) Hz, no rebuild")
             case .oldDeviceUnavailable, .newDeviceAvailable, .routeConfigurationChange:
-                self.requestRecovery("audio route changed (reason \(value))")
+                self.requestRecovery("audio route changed (reason \(value), sr=\(Int(currentSr)) installed=\(Int(self.installedInputSampleRate)))")
             default:
-                // Speaker toggles and category updates do not need a rebuilt graph.
-                break
+                if rateMismatched || !self.engine.isRunning {
+                    self.requestRecovery("audio route changed (reason \(value), sr=\(Int(currentSr)) installed=\(Int(self.installedInputSampleRate)), engine=\(self.engine.isRunning))")
+                }
             }
         }
         center.addObserver(forName: AVAudioSession.interruptionNotification,
@@ -157,6 +191,30 @@ final class AudioEngine {
                   let type = AVAudioSession.InterruptionType(rawValue: value) else { return }
             switch type {
             case .began:
+                self.interruptionVerifyWorkItem?.cancel()
+                self.interruptionVerifyWorkItem = nil
+                let sinceActivate = Date().timeIntervalSince(self.lastDidActivateAt)
+                if self.running, sinceActivate < 0.75 {
+                    // CallKit's ring teardown fires interruption(.began) ~35 ms after didActivate
+                    // with no matching .ended. Verify whether the engine actually stopped instead
+                    // of locking the live call in isInterrupted = true permanently.
+                    self.log("Audio interruption began \(Int(sinceActivate * 1000)) ms after didActivate " +
+                             "(ring teardown window; flag=\(self.running), engine=\(self.engine.isRunning)); verifying")
+                    let verify = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.interruptionVerifyWorkItem = nil
+                        guard self.running else { return }
+                        if !self.engine.isRunning {
+                            self.log("Audio engine stopped after post-activate interruption; requesting recovery")
+                            self.requestRecovery("post-activate interruption")
+                        } else {
+                            self.log("Audio engine still running after post-activate interruption; ignoring ring teardown")
+                        }
+                    }
+                    self.interruptionVerifyWorkItem = verify
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: verify)
+                    return
+                }
                 self.isInterrupted = true
                 self.log("Audio interruption began (flag=\(self.running), engine=\(self.engine.isRunning))")
                 if self.running {
@@ -164,12 +222,61 @@ final class AudioEngine {
                     self.engine.pause()
                 }
             case .ended:
+                self.interruptionVerifyWorkItem?.cancel()
+                self.interruptionVerifyWorkItem = nil
+                let wasInterrupted = self.isInterrupted
                 self.isInterrupted = false
-                self.log("Audio interruption ended (flag=\(self.running), engine=\(self.engine.isRunning))")
+                self.log("Audio interruption ended (flag=\(self.running), engine=\(self.engine.isRunning), wasInterrupted=\(wasInterrupted))")
                 self.requestRecovery("interruption ended")
             @unknown default:
                 break
             }
+        }
+    }
+
+    func noteCallKitActivated() {
+        lastDidActivateAt = Date()
+        interruptionVerifyWorkItem?.cancel()
+        interruptionVerifyWorkItem = nil
+        if isInterrupted {
+            isInterrupted = false
+            log("Cleared stale audio interruption on CallKit activation")
+        }
+        syncRouteState()
+    }
+
+    func syncRouteState() {
+        syncSpeakerFromCurrentRoute(reason: "sync", routeReason: nil)
+    }
+
+    private func hasExternalAudioOutput() -> Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains {
+            Self.externalAudioPorts.contains($0.portType)
+        }
+    }
+
+    private func isCurrentRouteSpeaker() -> Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains {
+            $0.portType == .builtInSpeaker
+        }
+    }
+
+    private func syncSpeakerFromCurrentRoute(reason: String, routeReason: AVAudioSession.RouteChangeReason?) {
+        let actualSpeaker = isCurrentRouteSpeaker()
+        let external = hasExternalAudioOutput()
+        if external {
+            userRequestedSpeaker = false
+        } else if routeReason == .override {
+            userRequestedSpeaker = actualSpeaker
+        } else if (routeReason == .newDeviceAvailable || routeReason == .oldDeviceUnavailable) && !actualSpeaker {
+            userRequestedSpeaker = false
+        }
+        let changed = isSpeakerEnabled != actualSpeaker || lastExternalRouteActive != external
+        if changed {
+            isSpeakerEnabled = actualSpeaker
+            lastExternalRouteActive = external
+            log("Audio route sync: speaker=\(actualSpeaker ? 1 : 0) external=\(external ? 1 : 0) (\(reason))")
+            NotificationCenter.default.post(name: Self.routeChanged, object: nil)
         }
     }
 
@@ -226,7 +333,7 @@ final class AudioEngine {
         guard !running else { return }
         do {
             try AVAudioSession.sharedInstance().setCategory(
-                .playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothHFP, .allowBluetoothA2DP]
+                .playAndRecord, mode: .voiceChat, options: Self.sessionCategoryOptions
             )
             try AVAudioSession.sharedInstance().setPreferredIOBufferDuration(0.02)
             isSessionPrepared = true
@@ -239,7 +346,10 @@ final class AudioEngine {
     func setSpeakerEnabled(_ enabled: Bool) -> Bool {
         do {
             try AVAudioSession.sharedInstance().overrideOutputAudioPort(enabled ? .speaker : .none)
+            userRequestedSpeaker = enabled
             isSpeakerEnabled = enabled
+            lastExternalRouteActive = hasExternalAudioOutput()
+            NotificationCenter.default.post(name: Self.routeChanged, object: nil)
             return true
         } catch {
             log("Speaker switch failed: \(error.localizedDescription)")
@@ -282,7 +392,8 @@ final class AudioEngine {
             log("Audio engine rebuilding (force=\(force), flag=\(wasRunning), " +
                 "engine=\(wasEngineRunning), session=\(session))")
         }
-        stop(preservingControls: true)
+        cancelPendingRecovery(reason: "engine start")
+        stop(preservingControls: true, clearFormatWait: false)
         guard microphoneAllowed else {
             log("Microphone permission missing")
             return
@@ -298,6 +409,22 @@ final class AudioEngine {
         // session is a no-op, so this both covers CallKit not having activated it and keeps the
         // recovery path deterministic after a route change.
         let audioSession = AVAudioSession.sharedInstance()
+        let categoryDrifted = audioSession.category != .playAndRecord
+            || audioSession.mode != .voiceChat
+            || !audioSession.categoryOptions.contains(.allowBluetooth)
+            || audioSession.categoryOptions.contains(.allowBluetoothA2DP)
+        if force || !isSessionPrepared || categoryDrifted {
+            if categoryDrifted {
+                log("Audio session category drifted (cat=\(audioSession.category.rawValue), mode=\(audioSession.mode.rawValue)); re-applying voiceChat")
+            }
+            do {
+                try audioSession.setCategory(.playAndRecord, mode: .voiceChat, options: Self.sessionCategoryOptions)
+                try audioSession.setPreferredIOBufferDuration(0.02)
+                isSessionPrepared = true
+            } catch {
+                log("Audio session category re-apply failed: \(error.localizedDescription)")
+            }
+        }
         do {
             try audioSession.setActive(true)
         } catch {
@@ -344,8 +471,10 @@ final class AudioEngine {
                 if attempt < maxStartAttempts, !running {
                     formatWait = (host: host, port: port, session: session, key: key, force: force)
                     if attempt == 6 || attempt == 13 { resetInputUnit(attempt: attempt) }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    formatWaitWorkItem?.cancel()
+                    let work = DispatchWorkItem { [weak self] in
                         guard let self else { return }
+                        self.formatWaitWorkItem = nil
                         guard let target = self.formatWait else {
                             self.log("Audio start wait ended: call audio was stopped meanwhile")
                             return
@@ -358,7 +487,11 @@ final class AudioEngine {
                         self.start(host: target.host, port: target.port, session: target.session, key: target.key,
                                    attempt: attempt + 1, force: target.force)
                     }
+                    formatWaitWorkItem = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
                 } else {
+                    formatWaitWorkItem?.cancel()
+                    formatWaitWorkItem = nil
                     formatWait = nil
                     log("Audio start gave up: the microphone reported no format in \(attempt) attempts")
                 }
@@ -369,6 +502,8 @@ final class AudioEngine {
 
             var pending: [Int16] = []
             var pendingMuteGeneration: UInt64?
+            var consecutiveConverterErrors = 0
+            var lastConverterErrorLogAt: TimeInterval = 0
             let tapFrames = AVAudioFrameCount(max(256, Int(inputFormat.sampleRate / 50)))
             input.installTap(onBus: 0, bufferSize: tapFrames, format: inputFormat) { [weak self] buffer, when in
                 guard let self else { return }
@@ -392,7 +527,22 @@ final class AudioEngine {
                     return buffer
                 }
                 guard conversionError == nil, converted.frameLength > 0,
-                      let channel = converted.floatChannelData?[0] else { return }
+                      let channel = converted.floatChannelData?[0] else {
+                    consecutiveConverterErrors += 1
+                    if now - lastConverterErrorLogAt >= 1.0 {
+                        lastConverterErrorLogAt = now
+                        let errCode = conversionError?.code ?? 0
+                        self.log("Audio capture converter failed (count=\(consecutiveConverterErrors), code=\(errCode), " +
+                                 "inSr=\(Int(buffer.format.sampleRate)), tapSr=\(Int(inputFormat.sampleRate)), frames=\(buffer.frameLength))")
+                    }
+                    if consecutiveConverterErrors == 5 || (consecutiveConverterErrors > 5 && consecutiveConverterErrors % 50 == 0) {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.requestRecovery("capture converter failed repeatedly")
+                        }
+                    }
+                    return
+                }
+                consecutiveConverterErrors = 0
                 if pendingMuteGeneration != captureMute.generation { pending.removeAll() }
                 pendingMuteGeneration = captureMute.generation
                 for index in 0..<Int(converted.frameLength) {
@@ -408,6 +558,7 @@ final class AudioEngine {
                                     generation: generation, captureMute: captureMute)
             }
             tapInstalled = true
+            installedInputSampleRate = inputFormat.sampleRate
             engine.prepare()
             let startBegan = Date()
             try engine.start()
@@ -415,7 +566,28 @@ final class AudioEngine {
             running = true
             lastStartCompletedAt = Date()
             startPlayerAfterFirstRender(generation: generation, vpMs: vpMs, startMs: startMs)
-            if isSpeakerEnabled { try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.speaker) }
+            let externalNow = hasExternalAudioOutput()
+            if externalNow {
+                userRequestedSpeaker = false
+                let routeChanged = isSpeakerEnabled || !lastExternalRouteActive
+                isSpeakerEnabled = false
+                lastExternalRouteActive = true
+                if routeChanged {
+                    log("Audio start: keeping external audio route instead of forcing speaker")
+                    NotificationCenter.default.post(name: Self.routeChanged, object: nil)
+                }
+            } else if userRequestedSpeaker {
+                try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.speaker)
+                let actual = isCurrentRouteSpeaker()
+                let routeChanged = isSpeakerEnabled != actual || lastExternalRouteActive
+                if routeChanged {
+                    isSpeakerEnabled = actual
+                    lastExternalRouteActive = false
+                    NotificationCenter.default.post(name: Self.routeChanged, object: nil)
+                }
+            } else {
+                syncSpeakerFromCurrentRoute(reason: "engine start", routeReason: nil)
+            }
         } catch {
             log("Audio engine start failed: \(error.localizedDescription)")
             stop()
@@ -591,14 +763,18 @@ final class AudioEngine {
     /// and speaker, and also drops a start still waiting for the microphone, which would otherwise
     /// bring the engine up again while nothing may play.
     func pause() {
-        formatWait = nil
-        stop(preservingControls: true)
+        stop(preservingControls: true, clearFormatWait: true)
     }
 
-    func stop(preservingControls: Bool = false) {
-        // start() calls this with preservingControls before it builds the graph; only a real stop
-        // (the call ended, CallKit deactivated the session) cancels a start waiting for the format.
-        if !preservingControls { formatWait = nil }
+    func stop(preservingControls: Bool = false, clearFormatWait: Bool = true) {
+        if clearFormatWait {
+            formatWaitWorkItem?.cancel()
+            formatWaitWorkItem = nil
+            formatWait = nil
+        }
+        cancelPendingRecovery(reason: "engine stop")
+        interruptionVerifyWorkItem?.cancel()
+        interruptionVerifyWorkItem = nil
         playerStartWait?.cancel()
         playerStartWait = nil
         captureLock.lock()
@@ -609,10 +785,19 @@ final class AudioEngine {
         captureLock.unlock()
         if !preservingControls {
             isMuted = false
+            userRequestedSpeaker = false
+            let hadSpeaker = isSpeakerEnabled
+            let hadExternal = lastExternalRouteActive
             isSpeakerEnabled = false
             try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.none)
+            let externalNow = hasExternalAudioOutput()
+            lastExternalRouteActive = externalNow
+            if hadSpeaker || hadExternal != externalNow {
+                NotificationCenter.default.post(name: Self.routeChanged, object: nil)
+            }
         }
         isInterrupted = false
+        installedInputSampleRate = 0
         if tapInstalled {
             engine.inputNode.removeTap(onBus: 0)
             tapInstalled = false
@@ -637,17 +822,62 @@ final class AudioEngine {
             self.lastDownlink = nil
             self.setDownlinkClock(0)
             self.loggedPlaybackDrops = 0
+            self.lastCaptureHealthAt = nil
+            self.lastProducedFrames = 0
+        }
+    }
+
+    private func cancelPendingRecovery(reason: String? = nil) {
+        guard let existing = recoveryWorkItem else { return }
+        existing.cancel()
+        recoveryWorkItem = nil
+        let dropped = pendingRecoveryReason
+        pendingRecoveryReason = nil
+        if let reason, let dropped {
+            log("Cancelled pending audio recovery '\(dropped)' (\(reason))")
         }
     }
 
     /// A route switch can invalidate the input tap without ending the CallKit call.
     private func requestRecovery(_ reason: String) {
-        guard running, !isInterrupted else { return }
+        guard running else {
+            log("Audio recovery skipped (\(reason)): engine not running")
+            return
+        }
+        guard !isInterrupted else {
+            log("Audio recovery deferred (\(reason)): audio session is interrupted")
+            return
+        }
         let now = Date()
-        guard now.timeIntervalSince(lastRecoveryRequest) > 1.5 else { return }
-        lastRecoveryRequest = now
-        log("Rebuilding call audio: \(reason) (flag=\(running), engine=\(engine.isRunning))")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.onNeedsRestart?() }
+        let engineRunning = engine.isRunning
+        let elapsed = now.timeIntervalSince(lastRecoveryRequest)
+        let delay: TimeInterval
+        if !engineRunning {
+            delay = 0.15
+            log("Rebuilding stopped call audio in \(Int(delay * 1000)) ms: \(reason) (flag=\(running), engine=false)")
+        } else if elapsed < 1.5 {
+            delay = max(0.3, 1.5 - elapsed)
+            log("Coalescing audio recovery in \(Int(delay * 1000)) ms: \(reason) (flag=\(running), engine=true)")
+        } else {
+            delay = 0.3
+            lastRecoveryRequest = now
+            log("Rebuilding call audio: \(reason) (flag=\(running), engine=true)")
+        }
+        recoveryWorkItem?.cancel()
+        pendingRecoveryReason = reason
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.recoveryWorkItem = nil
+            self.pendingRecoveryReason = nil
+            guard self.running, !self.isInterrupted else {
+                self.log("Skipped scheduled audio recovery '\(reason)' (flag=\(self.running), interrupted=\(self.isInterrupted))")
+                return
+            }
+            self.lastRecoveryRequest = Date()
+            self.onNeedsRestart?()
+        }
+        recoveryWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     // MARK: - networkQueue
@@ -739,12 +969,19 @@ final class AudioEngine {
         guard elapsed >= 5 else { return }
         lastCaptureHealthAt = now
         captureLock.lock()
+        let pacerGeneration = capturePacer.generation
         let produced = capturePacer.acceptedFrames
         let expired = capturePacer.droppedExpired
         let overflow = capturePacer.droppedOverflow
         // Read under the lock already held here; self.isMuted would take it again and deadlock.
         let mutedNow = captureMute.isMuted
         captureLock.unlock()
+        // stop() resets capturePacer synchronously on the main queue before its async block cancels
+        // this heartbeat on networkQueue; skip a tick whose pacer generation already rolled over.
+        guard let activeGeneration, pacerGeneration == activeGeneration, produced >= lastProducedFrames else {
+            lastCaptureHealthAt = nil
+            return
+        }
         let producedPerSecond = Int(Double(produced - lastProducedFrames) / elapsed)
         let sentPerSecond = Int(Double(sentFrames - lastSentFrames) / elapsed)
         lastProducedFrames = produced

@@ -189,4 +189,82 @@ class HealthSnapshotTest {
         val manifest = java.io.File("src/main/AndroidManifest.xml").readText()
         assertTrue(manifest.contains("<package android:name=\"${HealthReporter.UPDATER_PACKAGE}\" />"))
     }
+
+    // ---- Battery APNs hysteresis & distinct collapse IDs (v2.0.28) ----
+
+    @Test
+    fun batteryAlertHysteresisCoversAllTransitions() {
+        // Null or normal battery does nothing
+        assertEquals(BatteryAlertAction.NOTHING, nextBatteryAlertStep(BatteryAlertLevel.NONE, null))
+        assertEquals(BatteryAlertAction.NOTHING, nextBatteryAlertStep(BatteryAlertLevel.NONE, RedmiBattery(50, false)))
+        assertEquals(BatteryAlertAction.NOTHING, nextBatteryAlertStep(BatteryAlertLevel.NONE, RedmiBattery(16, false)))
+
+        // Crossing <=15% alerts LOW_15 once
+        assertEquals(BatteryAlertAction.SEND_LOW, nextBatteryAlertStep(BatteryAlertLevel.NONE, RedmiBattery(15, false)))
+        assertEquals(BatteryAlertAction.SEND_LOW, nextBatteryAlertStep(BatteryAlertLevel.NONE, RedmiBattery(6, false)))
+        assertEquals(BatteryAlertAction.NOTHING, nextBatteryAlertStep(BatteryAlertLevel.LOW_15, RedmiBattery(15, false)))
+        assertEquals(BatteryAlertAction.NOTHING, nextBatteryAlertStep(BatteryAlertLevel.LOW_15, RedmiBattery(12, false)))
+        assertEquals(BatteryAlertAction.NOTHING, nextBatteryAlertStep(BatteryAlertLevel.LOW_15, RedmiBattery(16, false)))
+        assertEquals(BatteryAlertAction.NOTHING, nextBatteryAlertStep(BatteryAlertLevel.LOW_15, RedmiBattery(21, false)))
+
+        // Crossing <=5% escalates to CRITICAL_5 (from NONE or LOW_15)
+        assertEquals(BatteryAlertAction.SEND_CRITICAL, nextBatteryAlertStep(BatteryAlertLevel.NONE, RedmiBattery(5, false)))
+        assertEquals(BatteryAlertAction.SEND_CRITICAL, nextBatteryAlertStep(BatteryAlertLevel.LOW_15, RedmiBattery(5, false)))
+        assertEquals(BatteryAlertAction.SEND_CRITICAL, nextBatteryAlertStep(BatteryAlertLevel.LOW_15, RedmiBattery(1, false)))
+        assertEquals(BatteryAlertAction.NOTHING, nextBatteryAlertStep(BatteryAlertLevel.CRITICAL_5, RedmiBattery(5, false)))
+
+        // CRITICAL_5 holds latch through 6..11, silently steps down to LOW_15 at 12..21 (no re-alert)
+        assertEquals(BatteryAlertAction.NOTHING, nextBatteryAlertStep(BatteryAlertLevel.CRITICAL_5, RedmiBattery(6, false)))
+        assertEquals(BatteryAlertAction.NOTHING, nextBatteryAlertStep(BatteryAlertLevel.CRITICAL_5, RedmiBattery(11, false)))
+        assertEquals(
+            BatteryAlertAction.SILENT_SET(BatteryAlertLevel.LOW_15),
+            nextBatteryAlertStep(BatteryAlertLevel.CRITICAL_5, RedmiBattery(12, false))
+        )
+        assertEquals(
+            BatteryAlertAction.SILENT_SET(BatteryAlertLevel.LOW_15),
+            nextBatteryAlertStep(BatteryAlertLevel.CRITICAL_5, RedmiBattery(15, false))
+        )
+        assertEquals(
+            BatteryAlertAction.SILENT_SET(BatteryAlertLevel.LOW_15),
+            nextBatteryAlertStep(BatteryAlertLevel.CRITICAL_5, RedmiBattery(16, false))
+        )
+        assertEquals(
+            BatteryAlertAction.SILENT_SET(BatteryAlertLevel.LOW_15),
+            nextBatteryAlertStep(BatteryAlertLevel.CRITICAL_5, RedmiBattery(21, false))
+        )
+
+        // >=22% or charging forgets any active latch
+        assertEquals(BatteryAlertAction.FORGET, nextBatteryAlertStep(BatteryAlertLevel.LOW_15, RedmiBattery(22, false)))
+        assertEquals(BatteryAlertAction.FORGET, nextBatteryAlertStep(BatteryAlertLevel.CRITICAL_5, RedmiBattery(22, false)))
+        assertEquals(BatteryAlertAction.NOTHING, nextBatteryAlertStep(BatteryAlertLevel.NONE, RedmiBattery(22, false)))
+        assertEquals(BatteryAlertAction.FORGET, nextBatteryAlertStep(BatteryAlertLevel.LOW_15, RedmiBattery(10, true)))
+        assertEquals(BatteryAlertAction.FORGET, nextBatteryAlertStep(BatteryAlertLevel.CRITICAL_5, RedmiBattery(3, true)))
+        assertEquals(BatteryAlertAction.NOTHING, nextBatteryAlertStep(BatteryAlertLevel.NONE, RedmiBattery(3, true)))
+    }
+
+    @Test
+    fun healthChangeKeyDistinguishesBatteryAlertCrossingsWithoutBreakingDefaultContract() {
+        val at16 = healthChangeKey(emptyList(), "b1", UpdaterState(true, false), batteryBand(16, false), batteryAlertKey(RedmiBattery(16, false)))
+        val at15 = healthChangeKey(emptyList(), "b1", UpdaterState(true, false), batteryBand(15, false), batteryAlertKey(RedmiBattery(15, false)))
+        val at6 = healthChangeKey(emptyList(), "b1", UpdaterState(true, false), batteryBand(6, false), batteryAlertKey(RedmiBattery(6, false)))
+        val at5 = healthChangeKey(emptyList(), "b1", UpdaterState(true, false), batteryBand(5, false), batteryAlertKey(RedmiBattery(5, false)))
+        assertNotEquals(at16, at15)
+        assertNotEquals(at6, at5)
+        // Default param matches explicit null
+        assertEquals(
+            healthChangeKey(emptyList(), "b1", UpdaterState(true, false), "low"),
+            at16
+        )
+    }
+
+    @Test
+    fun vendorFixAndBatteryAlertsUseDistinctCollapseIdsAndClearTurkishCopy() {
+        val vendorCollapse = healthCollapseId(listOf(HealthCheck.VENDOR_FIX))
+        assertEquals("redmi-vendor-fix", vendorCollapse)
+        assertNotEquals(vendorCollapse, HealthReporter.BATTERY_ALERT_COLLAPSE_ID)
+        assertEquals("redmi-battery", HealthReporter.BATTERY_ALERT_COLLAPSE_ID)
+        assertEquals(2L * 3600, HealthReporter.BATTERY_ALERT_LIFETIME_SECONDS)
+        assertEquals("Redmi pili %15 — kapanmadan şarja tak", batteryAlertBody(BatteryAlertLevel.LOW_15, 15))
+        assertEquals("Redmi pili kritik (%5) — hemen şarja tak!", batteryAlertBody(BatteryAlertLevel.CRITICAL_5, 5))
+    }
 }
