@@ -5,6 +5,8 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -20,6 +22,8 @@ import android.telecom.Call
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.ImageView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
@@ -27,6 +31,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import com.google.android.material.button.MaterialButton
 import com.ilkay.redmigateway.R
 import com.ilkay.redmigateway.audio.CallAudioRelay
 import com.ilkay.redmigateway.databinding.ActivityCallBinding
@@ -39,9 +44,10 @@ import com.ilkay.redmigateway.telecom.IncomingCallPresenter
 import com.ilkay.redmigateway.telecom.RedmiRinger
 
 /**
- * Modernized in-call experience matching iOS CallKit and Google Pixel Dialer standards.
- * Features edge-to-edge dark immersive mode, 3x2 glass action grid, hero caller typography,
- * instant 72dp action buttons, DTMF keypad, and proximity screen management.
+ * Hardware-grade in-call experience matching Google Phone and Samsung One UI standards.
+ * Features a calm solid dark surface, 3x2 64dp circular controls with inverted high-contrast
+ * active states, hero caller typography with colored initial fallback, DTMF keypad,
+ * and proximity screen management.
  */
 class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRelay.Listener, SensorEventListener, ContactResolver.Listener {
     private companion object {
@@ -60,6 +66,7 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
     private var proximityWakeLock: PowerManager.WakeLock? = null
     private var isProximityNear = false
     private var isMuted = false
+    private var hasContactPhoto = false
     private var currentTrackedCallId: String? = null
     private var lastResolvedNumber: String? = null
     private var lastHeldNumber: String? = null
@@ -134,6 +141,18 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
         setupActiveControls()
         setupDtmfKeypad()
         setupAudioTransfer()
+        // Tactile press scale on primary circular controls only (never on DTMF keys).
+        UiMotion.attachPressScale(
+            binding.mute,
+            binding.keypadToggle,
+            binding.speaker,
+            binding.holdButton,
+            binding.gridTransferButton,
+            binding.moreButton,
+            binding.answer,
+            binding.reject,
+            binding.hangup,
+        )
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (binding.dtmfContainer.visibility == View.VISIBLE) {
@@ -355,36 +374,53 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
         }
     }
 
+    private fun applyActionButtonStyle(
+        button: MaterialButton,
+        label: TextView,
+        active: Boolean,
+        activeLabelColorRes: Int = R.color.call_text_primary,
+        inactiveIconTintRes: Int = R.color.call_text_primary,
+        inactiveLabelColorRes: Int = R.color.call_text_secondary,
+    ) {
+        if (active) {
+            button.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.call_btn_active_bg))
+            button.strokeWidth = 0
+            button.iconTint = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.call_btn_active_fg))
+            button.rippleColor = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.call_ripple_on_light))
+            label.setTextColor(ContextCompat.getColor(this, activeLabelColorRes))
+        } else {
+            button.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.call_btn_bg))
+            button.strokeColor = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.call_card_stroke))
+            button.strokeWidth = (1f * resources.displayMetrics.density).toInt().coerceAtLeast(1)
+            button.iconTint = ColorStateList.valueOf(ContextCompat.getColor(this, inactiveIconTintRes))
+            button.rippleColor = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.call_ripple_on_dark))
+            label.setTextColor(ContextCompat.getColor(this, inactiveLabelColorRes))
+        }
+    }
+
     private fun updateMuteState() {
         binding.muteLabel.text = if (isMuted) "Sesi Aç" else "Sessiz"
         // The label carries the state; mirror it so TalkBack announces the button once, correctly.
         binding.mute.contentDescription = binding.muteLabel.text
-        if (isMuted) {
-            binding.mute.setIconResource(R.drawable.ic_mic_off)
-            binding.mute.setBackgroundResource(R.drawable.bg_glass_circle_active)
-            binding.mute.setIconTintResource(R.color.call_bg_start)
-            binding.muteLabel.setTextColor(ContextCompat.getColor(this, R.color.neon_amber))
-        } else {
-            binding.mute.setIconResource(R.drawable.ic_mic)
-            binding.mute.setBackgroundResource(R.drawable.bg_glass_circle)
-            binding.mute.setIconTintResource(android.R.color.white)
-            binding.muteLabel.setTextColor(ContextCompat.getColor(this, R.color.call_text_slate))
-        }
+        binding.mute.setIconResource(if (isMuted) R.drawable.ic_mic_off else R.drawable.ic_mic)
+        applyActionButtonStyle(
+            button = binding.mute,
+            label = binding.muteLabel,
+            active = isMuted,
+            activeLabelColorRes = R.color.call_wait_accent,
+        )
     }
 
     private fun updateSpeakerLabel() {
         val isSpeaker = GatewayInCallService.isSpeakerOn()
         binding.speakerLabel.text = if (isSpeaker) "Ahize" else "Hoparlör"
         binding.speaker.contentDescription = binding.speakerLabel.text
-        if (isSpeaker) {
-            binding.speaker.setBackgroundResource(R.drawable.bg_glass_circle_active)
-            binding.speaker.setIconTintResource(R.color.call_bg_start)
-            binding.speakerLabel.setTextColor(ContextCompat.getColor(this, R.color.neon_sky))
-        } else {
-            binding.speaker.setBackgroundResource(R.drawable.bg_glass_circle)
-            binding.speaker.setIconTintResource(android.R.color.white)
-            binding.speakerLabel.setTextColor(ContextCompat.getColor(this, R.color.call_text_slate))
-        }
+        applyActionButtonStyle(
+            button = binding.speaker,
+            label = binding.speakerLabel,
+            active = isSpeaker,
+            activeLabelColorRes = R.color.call_route_accent,
+        )
     }
 
     private fun setKeypadVisible(visible: Boolean) {
@@ -392,15 +428,12 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
         binding.controlsGrid.visibility = if (visible) View.GONE else View.VISIBLE
         binding.keypadLabel.text = if (visible) "Gizle" else "Tuşlar"
         binding.keypadToggle.contentDescription = if (visible) "Tuş takımını kapat" else "Tuş takımını aç"
-        if (visible) {
-            binding.keypadToggle.setBackgroundResource(R.drawable.bg_glass_circle_active)
-            binding.keypadToggle.setIconTintResource(R.color.call_bg_start)
-            binding.keypadLabel.setTextColor(ContextCompat.getColor(this, R.color.neon_sky))
-        } else {
-            binding.keypadToggle.setBackgroundResource(R.drawable.bg_glass_circle)
-            binding.keypadToggle.setIconTintResource(android.R.color.white)
-            binding.keypadLabel.setTextColor(ContextCompat.getColor(this, R.color.call_text_slate))
-        }
+        applyActionButtonStyle(
+            button = binding.keypadToggle,
+            label = binding.keypadLabel,
+            active = visible,
+            activeLabelColorRes = R.color.call_route_accent,
+        )
     }
 
     private fun setupDtmfKeypad() {
@@ -549,6 +582,7 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
             binding.avatarContainer.layoutParams = lp
             binding.avatarContainer.radius = px / 2f
         }
+        binding.contactInitial.textSize = if (compact) 30f else 42f
     }
 
     private fun setupAudioTransfer() {
@@ -584,7 +618,11 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
             val onIPhone = owner == CallAudioRelay.Owner.IPHONE
             // While the iPhone owns the call, Redmi mute/speaker would act on a muted device.
             binding.mute.isEnabled = !onIPhone
+            binding.mute.alpha = if (!onIPhone) 1f else 0.45f
+            binding.muteLabel.alpha = if (!onIPhone) 1f else 0.45f
             binding.speaker.isEnabled = !onIPhone
+            binding.speaker.alpha = if (!onIPhone) 1f else 0.45f
+            binding.speakerLabel.alpha = if (!onIPhone) 1f else 0.45f
             // The person talks on the iPhone and this phone is in a pocket: let its screen time out
             // instead of keeping a lit hang-up button against the fabric for the whole call.
             applyKeepScreenOn(owner)
@@ -593,41 +631,51 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
                 updateMuteState()
             }
             val iPhoneConnected = iPhoneAudioLinkUp()
+            binding.audioStatusCard.strokeColor = ContextCompat.getColor(this, R.color.call_card_stroke)
             when (owner) {
                 CallAudioRelay.Owner.IPHONE -> {
-                    binding.audioStatusCard.strokeColor = ContextCompat.getColor(this, R.color.neon_sky)
                     binding.audioStatusIcon.setImageResource(R.drawable.ic_transfer_iphone)
-                    binding.audioStatusIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.neon_sky))
+                    binding.audioStatusIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.call_route_accent))
                     binding.audioStatusTitle.text = "Görüşme iPhone'da"
-                    binding.audioStatusTitle.setTextColor(ContextCompat.getColor(this, R.color.neon_sky))
+                    binding.audioStatusTitle.setTextColor(ContextCompat.getColor(this, R.color.call_route_accent))
                     binding.audioStatusDetail.text = "Bu telefonun mikrofonu ve ahizesi kapalı."
                     binding.audioTransferButton.visibility = View.VISIBLE
                     binding.audioTransferButton.isEnabled = true
                     binding.audioTransferButton.text = "Redmi'ye al"
-                    binding.audioTransferButton.setTextColor(ContextCompat.getColor(this, R.color.neon_sky))
-                    binding.audioTransferButton.strokeColor = ContextCompat.getColorStateList(this, R.color.neon_sky)
+                    binding.audioTransferButton.setTextColor(ContextCompat.getColor(this, R.color.call_route_accent))
+                    binding.audioTransferButton.strokeColor = ContextCompat.getColorStateList(this, R.color.call_route_accent)
                     binding.gridTransferLabel.text = "Redmi'ye Al"
+                    applyActionButtonStyle(
+                        button = binding.gridTransferButton,
+                        label = binding.gridTransferLabel,
+                        active = true,
+                        activeLabelColorRes = R.color.call_route_accent,
+                    )
                 }
                 CallAudioRelay.Owner.PREPARING_IPHONE -> {
-                    binding.audioStatusCard.strokeColor = ContextCompat.getColor(this, R.color.neon_sky)
                     binding.audioStatusIcon.setImageResource(R.drawable.ic_transfer_iphone)
-                    binding.audioStatusIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.neon_sky))
+                    binding.audioStatusIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.call_route_accent))
                     binding.audioStatusTitle.text = "iPhone hazırlanıyor"
-                    binding.audioStatusTitle.setTextColor(ContextCompat.getColor(this, R.color.neon_sky))
+                    binding.audioStatusTitle.setTextColor(ContextCompat.getColor(this, R.color.call_route_accent))
                     binding.audioStatusDetail.text = "iPhone sesi doğrulanana kadar görüşme bu telefonda sürer."
                     binding.audioTransferButton.visibility = View.VISIBLE
                     binding.audioTransferButton.isEnabled = true
                     binding.audioTransferButton.text = "Redmi'de kal"
-                    binding.audioTransferButton.setTextColor(ContextCompat.getColor(this, R.color.neon_sky))
-                    binding.audioTransferButton.strokeColor = ContextCompat.getColorStateList(this, R.color.neon_sky)
+                    binding.audioTransferButton.setTextColor(ContextCompat.getColor(this, R.color.call_route_accent))
+                    binding.audioTransferButton.strokeColor = ContextCompat.getColorStateList(this, R.color.call_route_accent)
                     binding.gridTransferLabel.text = "Redmi'de Kal"
+                    applyActionButtonStyle(
+                        button = binding.gridTransferButton,
+                        label = binding.gridTransferLabel,
+                        active = true,
+                        activeLabelColorRes = R.color.call_route_accent,
+                    )
                 }
                 CallAudioRelay.Owner.REDMI -> {
-                    binding.audioStatusCard.strokeColor = ContextCompat.getColor(this, R.color.call_answer)
                     binding.audioStatusIcon.setImageResource(R.drawable.ic_volume_up)
-                    binding.audioStatusIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.call_answer))
+                    binding.audioStatusIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.call_answer_text))
                     binding.audioStatusTitle.text = "Görüşme bu telefonda"
-                    binding.audioStatusTitle.setTextColor(ContextCompat.getColor(this, R.color.call_answer))
+                    binding.audioStatusTitle.setTextColor(ContextCompat.getColor(this, R.color.call_answer_text))
                     binding.audioStatusDetail.text = when (CallAudioRelay.lastReason) {
                         "iphone_audio_lost", "iphone_not_receiving", "uplink_stalled", "downlink_stalled" ->
                             "iPhone bağlantısı zayıfladı; ses bu telefona alındı."
@@ -641,14 +689,19 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
                     binding.audioTransferButton.visibility = View.VISIBLE
                     binding.audioTransferButton.isEnabled = iPhoneConnected
                     binding.audioTransferButton.text = if (iPhoneConnected) "iPhone'a aktar" else "iPhone bağlı değil"
-                    val transferColor = if (iPhoneConnected) R.color.call_answer else R.color.text_muted
+                    val transferColor = if (iPhoneConnected) R.color.call_answer_text else R.color.call_text_secondary
                     binding.audioTransferButton.setTextColor(ContextCompat.getColor(this, transferColor))
                     binding.audioTransferButton.strokeColor = ContextCompat.getColorStateList(this, transferColor)
                     binding.gridTransferLabel.text = if (iPhoneConnected) "iPhone'a Aktar" else "iPhone bağlı değil"
+                    applyActionButtonStyle(
+                        button = binding.gridTransferButton,
+                        label = binding.gridTransferLabel,
+                        active = false,
+                        inactiveIconTintRes = if (iPhoneConnected) R.color.call_route_accent else R.color.call_text_secondary,
+                        inactiveLabelColorRes = if (iPhoneConnected) R.color.call_route_accent else R.color.call_text_secondary,
+                    )
                 }
             }
-            // The grid key owns a custom ripple background, so Material's disabled tint never shows;
-            // dim the key and its label explicitly. Bringing audio back to Redmi needs no iPhone link.
             val gridUsable = owner != CallAudioRelay.Owner.REDMI || iPhoneConnected
             binding.gridTransferButton.isEnabled = gridUsable
             binding.gridTransferButton.alpha = if (gridUsable) 1f else 0.45f
@@ -689,7 +742,7 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
                 binding.contactName.text = "Konferans Görüşme"
                 val summary = CallManager.getConferenceParticipantSummary()
                 binding.number.text = summary ?: (number?.takeIf { it.isNotBlank() } ?: "Konferans Görüşmesi")
-                binding.number.textSize = 17f
+                binding.number.textSize = 16f
                 binding.avatarContainer.visibility = View.GONE
             } else {
                 binding.avatarContainer.visibility = View.VISIBLE
@@ -708,17 +761,14 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
                 else -> "Arama Bağlanıyor"
             }
 
-            if (state == "holding") {
-                binding.holdButton.setBackgroundResource(R.drawable.bg_glass_circle_active)
-                binding.holdButton.setIconTintResource(R.color.call_bg_start)
-                binding.holdLabel.text = "Sürdür"
-                binding.holdLabel.setTextColor(ContextCompat.getColor(this, R.color.neon_amber))
-            } else {
-                binding.holdButton.setBackgroundResource(R.drawable.bg_glass_circle)
-                binding.holdButton.setIconTintResource(android.R.color.white)
-                binding.holdLabel.text = "Beklet"
-                binding.holdLabel.setTextColor(ContextCompat.getColor(this, R.color.call_text_slate))
-            }
+            val holding = state == "holding"
+            binding.holdLabel.text = if (holding) "Sürdür" else "Beklet"
+            applyActionButtonStyle(
+                button = binding.holdButton,
+                label = binding.holdLabel,
+                active = holding,
+                activeLabelColorRes = R.color.call_wait_accent,
+            )
             binding.holdButton.contentDescription = binding.holdLabel.text
 
             val incoming = state == "ringing"
@@ -764,12 +814,16 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
 
     override fun onContactResolved(number: String, name: String) {
         runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
             val normalizedTarget = ContactResolver.normalize(number)
             val currentNum = CallManager.currentPhoneNumber
             if (currentNum != null && ContactResolver.normalize(currentNum) == normalizedTarget) {
                 binding.contactName.text = name
                 binding.contactName.visibility = View.VISIBLE
-                binding.number.textSize = 17f
+                binding.number.textSize = 16f
+                if (!hasContactPhoto) {
+                    bindCallerAvatar(name, photoBitmap = null)
+                }
             }
             val waitingNum = CallManager.waitingNumber
             if (waitingNum != null && ContactResolver.normalize(waitingNum) == normalizedTarget) {
@@ -784,17 +838,57 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
         }
     }
 
+    /**
+     * Renders the hero caller avatar: contact photo when available, else a crisp high-contrast
+     * colored Turkish initial matching PhoneViews, else the person silhouette for unknown/numeric callers.
+     */
+    private fun bindCallerAvatar(name: String?, photoBitmap: Bitmap?) {
+        val strokePx = (1f * resources.displayMetrics.density).toInt().coerceAtLeast(1)
+        if (photoBitmap != null) {
+            hasContactPhoto = true
+            binding.avatarContainer.setCardBackgroundColor(ContextCompat.getColor(this, R.color.call_btn_bg))
+            binding.avatarContainer.strokeWidth = strokePx
+            binding.avatarContainer.strokeColor = ContextCompat.getColor(this, R.color.call_card_stroke)
+            binding.contactInitial.visibility = View.GONE
+            binding.contactPhoto.visibility = View.VISIBLE
+            binding.contactPhoto.imageTintList = null
+            binding.contactPhoto.scaleType = ImageView.ScaleType.CENTER_CROP
+            binding.contactPhoto.setImageBitmap(photoBitmap)
+            return
+        }
+        hasContactPhoto = false
+        val initial = AvatarPalette.initialLetter(name)
+        if (initial != null && !name.isNullOrBlank()) {
+            binding.avatarContainer.setCardBackgroundColor(AvatarPalette.colorFor(this, name))
+            binding.avatarContainer.strokeWidth = 0
+            binding.contactInitial.text = initial
+            binding.contactInitial.visibility = View.VISIBLE
+            binding.contactPhoto.visibility = View.GONE
+            binding.contactPhoto.setImageDrawable(null)
+        } else {
+            binding.avatarContainer.setCardBackgroundColor(ContextCompat.getColor(this, R.color.call_btn_bg))
+            binding.avatarContainer.strokeWidth = strokePx
+            binding.avatarContainer.strokeColor = ContextCompat.getColor(this, R.color.call_card_stroke)
+            binding.contactInitial.visibility = View.GONE
+            binding.contactPhoto.visibility = View.VISIBLE
+            binding.contactPhoto.scaleType = ImageView.ScaleType.CENTER_INSIDE
+            binding.contactPhoto.setImageResource(R.drawable.ic_person_avatar)
+            binding.contactPhoto.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.call_text_secondary))
+        }
+    }
+
     private fun resolveContact(number: String?) {
         binding.contactName.visibility = View.GONE
-        binding.contactPhoto.setImageResource(R.drawable.ic_person_avatar)
         binding.number.textSize = 28f
+        bindCallerAvatar(name = null, photoBitmap = null)
         if (number.isNullOrBlank()) return
 
         val cached = ContactResolver.getCached(number)
         if (cached != null) {
             binding.contactName.text = cached
             binding.contactName.visibility = View.VISIBLE
-            binding.number.textSize = 18f
+            binding.number.textSize = 16f
+            bindCallerAvatar(name = cached, photoBitmap = null)
         } else {
             GatewayWebSocketServer.requestContactResolution(number)
         }
@@ -809,20 +903,23 @@ class CallActivity : AppCompatActivity(), CallManager.CallListener, CallAudioRel
                 ), null, null, null)?.use { cursor ->
                     if (cursor.moveToFirst()) {
                         val name = cursor.getString(0)
-                        val photo = cursor.getString(1)
+                        val photoUri = cursor.getString(1)
+                        val bitmap = photoUri?.takeIf { it.isNotBlank() }?.let { uriStr ->
+                            runCatching {
+                                contentResolver.openInputStream(Uri.parse(uriStr))?.use(BitmapFactory::decodeStream)
+                            }.getOrNull()
+                        }
                         runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
                             val currentNum = CallManager.currentPhoneNumber
                             if (currentNum != null && ContactResolver.normalize(currentNum) == ContactResolver.normalize(number)) {
-                                if (!name.isNullOrBlank()) {
-                                    binding.contactName.text = name
+                                val effectiveName = name?.takeIf { it.isNotBlank() } ?: ContactResolver.getCached(number) ?: cached
+                                if (!effectiveName.isNullOrBlank()) {
+                                    binding.contactName.text = effectiveName
                                     binding.contactName.visibility = View.VISIBLE
-                                    binding.number.textSize = 17f
+                                    binding.number.textSize = 16f
                                 }
-                                if (!photo.isNullOrBlank()) {
-                                    binding.contactPhoto.setImageURI(Uri.parse(photo))
-                                } else {
-                                    binding.contactPhoto.setImageResource(R.drawable.ic_person_avatar)
-                                }
+                                bindCallerAvatar(effectiveName, bitmap)
                             }
                         }
                     }

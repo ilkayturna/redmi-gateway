@@ -25,4 +25,23 @@
     <color name="pb_empty_circle">#1C242A</color>
     <color name="pb_bubble_in">#243039</color>
     <color name="pb_row_selector">#1FFFFFFF</color>
+
+    <!-- In-Call Screen Hardware Palette (Fixed Dark Surface) -->
+    <color name="call_surface_bg">#0F1419</color>
+    <color name="call_surface_card">#192127</color>
+    <color name="call_btn_bg">#243039</color>
+    <color name="call_btn_active_bg">#F0F3F4</color>
+    <color name="call_btn_active_fg">#10161B</color>
+    <color name="call_text_primary">#F0F3F4</color>
+    <color name="call_text_secondary">#9BA8B4</color>
+    <color name="call_decline">#D93025</color>
+    <color name="call_decline_text">#FF9A8F</color>
+    <color name="call_answer">#1E9E4F</color>
+    <color name="call_answer_text">#6FD9A7</color>
+    <color name="call_route_accent">#91B8FA</color>
+    <color name="call_wait_accent">#F7C36B</color>
+    <color name="call_card_stroke">#2A353E</color>
+    <color name="call_on_action">#FFFFFF</color>
+    <color name="call_ripple_on_dark">#33F0F3F4</color>
+    <color name="call_ripple_on_light">#2410161B</color>
 </resources>

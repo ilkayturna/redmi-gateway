@@ -5,7 +5,7 @@
     android:id="@+id/callRoot"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@drawable/bg_call_gradient"
+    android:background="@color/call_surface_bg"
     android:fitsSystemWindows="false">
 
     <!-- ==================== TOP BAR SECTION ==================== -->
@@ -13,9 +13,9 @@
         android:id="@+id/topBarContainer"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_marginStart="20dp"
+        android:layout_marginStart="16dp"
         android:layout_marginTop="12dp"
-        android:layout_marginEnd="20dp"
+        android:layout_marginEnd="16dp"
         android:gravity="center_horizontal"
         android:orientation="vertical"
         app:layout_constraintEnd_toEndOf="parent"
@@ -27,7 +27,7 @@
             android:id="@+id/statusPill"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:background="@drawable/bg_glass_pill"
+            android:background="@drawable/bg_call_status_pill"
             android:gravity="center_vertical"
             android:orientation="horizontal"
             android:paddingStart="16dp"
@@ -39,20 +39,21 @@
                 android:id="@+id/state"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:fontFamily="sans-serif-medium"
                 android:text="Arama Bağlanıyor"
-                android:textColor="#E2E8F0"
-                android:textSize="14sp"
-                android:textStyle="bold" />
+                android:textColor="@color/call_text_primary"
+                android:textSize="14sp" />
 
             <TextView
                 android:id="@+id/callDuration"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="10dp"
+                android:fontFamily="sans-serif-medium"
+                android:fontFeatureSettings="tnum"
                 android:text="00:00"
-                android:textColor="@color/neon_sky"
+                android:textColor="@color/call_route_accent"
                 android:textSize="14sp"
-                android:textStyle="bold"
                 android:visibility="gone"
                 tools:visibility="visible" />
         </LinearLayout>
@@ -64,42 +65,42 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
             android:visibility="gone"
-            app:cardBackgroundColor="#E61E293B"
-            app:cardCornerRadius="18dp"
-            app:cardElevation="6dp"
-            app:strokeColor="@color/neon_amber"
-            app:strokeWidth="1.5dp"
+            app:cardBackgroundColor="@color/call_surface_card"
+            app:cardCornerRadius="16dp"
+            app:cardElevation="0dp"
+            app:strokeColor="@color/call_card_stroke"
+            app:strokeWidth="1dp"
             tools:visibility="visible">
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
-                android:padding="14dp">
+                android:padding="16dp">
 
                 <TextView
                     android:id="@+id/waitingTitle"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:ellipsize="end"
+                    android:fontFamily="sans-serif-medium"
                     android:gravity="center"
                     android:maxLines="1"
-                    android:textColor="#F8FAFC"
-                    android:textSize="14sp"
-                    android:textStyle="bold" />
+                    android:textColor="@color/call_text_primary"
+                    android:textSize="14sp" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/waitingHoldAndAnswer"
                     android:layout_width="match_parent"
                     android:layout_height="48dp"
-                    android:layout_marginTop="10dp"
+                    android:layout_marginTop="12dp"
+                    android:fontFamily="sans-serif-medium"
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
                     android:text="Beklet ve yanıtla"
                     android:textAllCaps="false"
-                    android:textColor="#FFFFFF"
-                    android:textSize="13sp"
-                    android:textStyle="bold"
+                    android:textColor="@color/call_btn_active_fg"
+                    android:textSize="14sp"
                     app:backgroundTint="@color/call_answer"
                     app:cornerRadius="24dp" />
 
@@ -116,14 +117,16 @@
                         android:layout_height="48dp"
                         android:layout_marginEnd="6dp"
                         android:layout_weight="1"
+                        android:fontFamily="sans-serif-medium"
                         android:insetTop="0dp"
                         android:insetBottom="0dp"
                         android:text="Reddet"
                         android:textAllCaps="false"
-                        android:textColor="@color/call_decline"
-                        android:textSize="13sp"
+                        android:textColor="@color/call_decline_text"
+                        android:textSize="14sp"
                         app:cornerRadius="24dp"
-                        app:strokeColor="@color/call_decline" />
+                        app:strokeColor="@color/call_decline_text"
+                        app:strokeWidth="1dp" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/waitingAnswer"
@@ -132,14 +135,16 @@
                         android:layout_height="48dp"
                         android:layout_marginStart="6dp"
                         android:layout_weight="1"
+                        android:fontFamily="sans-serif-medium"
                         android:insetTop="0dp"
                         android:insetBottom="0dp"
                         android:text="Bitir ve yanıtla"
                         android:textAllCaps="false"
-                        android:textColor="@color/neon_amber"
-                        android:textSize="13sp"
+                        android:textColor="@color/call_wait_accent"
+                        android:textSize="14sp"
                         app:cornerRadius="24dp"
-                        app:strokeColor="@color/neon_amber" />
+                        app:strokeColor="@color/call_wait_accent"
+                        app:strokeWidth="1dp" />
                 </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
@@ -151,18 +156,18 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
             android:visibility="gone"
-            app:cardBackgroundColor="#E61E293B"
-            app:cardCornerRadius="18dp"
-            app:cardElevation="6dp"
-            app:strokeColor="#4D38BDF8"
-            app:strokeWidth="1.5dp"
+            app:cardBackgroundColor="@color/call_surface_card"
+            app:cardCornerRadius="16dp"
+            app:cardElevation="0dp"
+            app:strokeColor="@color/call_card_stroke"
+            app:strokeWidth="1dp"
             tools:visibility="visible">
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
-                android:padding="14dp">
+                android:padding="16dp">
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -176,16 +181,16 @@
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
                         android:ellipsize="end"
+                        android:fontFamily="sans-serif-medium"
                         android:maxLines="1"
-                        android:textColor="#F8FAFC"
+                        android:textColor="@color/call_text_primary"
                         android:textSize="14sp"
-                        android:textStyle="bold"
                         tools:text="Beklemede: İlkay Turna" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/heldCallHangup"
-                        android:layout_width="36dp"
-                        android:layout_height="36dp"
+                        android:layout_width="48dp"
+                        android:layout_height="48dp"
                         android:layout_marginStart="8dp"
                         android:contentDescription="Bekleyen aramayı sonlandır"
                         android:insetLeft="0dp"
@@ -194,12 +199,13 @@
                         android:insetBottom="0dp"
                         android:padding="0dp"
                         app:backgroundTint="@color/call_decline"
-                        app:cornerRadius="18dp"
+                        app:cornerRadius="24dp"
                         app:icon="@drawable/ic_call_end"
                         app:iconGravity="textStart"
                         app:iconPadding="0dp"
-                        app:iconSize="18dp"
-                        app:iconTint="#FFFFFF" />
+                        app:iconSize="20dp"
+                        app:iconTint="@color/call_on_action"
+                        app:rippleColor="@color/call_ripple_on_dark" />
                 </LinearLayout>
 
                 <TextView
@@ -207,8 +213,9 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
+                    android:fontFamily="sans-serif"
                     android:text="Birleştiriliyor… Bu 20 saniye kadar sürebilir."
-                    android:textColor="@color/neon_amber"
+                    android:textColor="@color/call_wait_accent"
                     android:textSize="12sp"
                     android:visibility="gone" />
 
@@ -225,14 +232,16 @@
                         android:layout_height="48dp"
                         android:layout_marginEnd="6dp"
                         android:layout_weight="1"
+                        android:fontFamily="sans-serif-medium"
                         android:insetTop="0dp"
                         android:insetBottom="0dp"
                         android:text="Değiştir"
                         android:textAllCaps="false"
-                        android:textColor="@color/neon_sky"
-                        android:textSize="13sp"
+                        android:textColor="@color/call_route_accent"
+                        android:textSize="14sp"
                         app:cornerRadius="24dp"
-                        app:strokeColor="@color/neon_sky" />
+                        app:strokeColor="@color/call_route_accent"
+                        app:strokeWidth="1dp" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/mergeCallsButton"
@@ -241,29 +250,31 @@
                         android:layout_height="48dp"
                         android:layout_marginStart="6dp"
                         android:layout_weight="1"
+                        android:fontFamily="sans-serif-medium"
                         android:insetTop="0dp"
                         android:insetBottom="0dp"
                         android:text="Birleştir"
                         android:textAllCaps="false"
-                        android:textColor="@color/call_answer"
-                        android:textSize="13sp"
+                        android:textColor="@color/call_answer_text"
+                        android:textSize="14sp"
                         app:cornerRadius="24dp"
-                        app:strokeColor="@color/call_answer" />
+                        app:strokeColor="@color/call_answer_text"
+                        app:strokeWidth="1dp" />
                 </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Modern Audio Route Chip (Compact capsule / Dynamic Island style) -->
+        <!-- Audio Route Capsule Card -->
         <com.google.android.material.card.MaterialCardView
             android:id="@+id/audioStatusCard"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
             android:visibility="gone"
-            app:cardBackgroundColor="#D9162032"
-            app:cardCornerRadius="22dp"
-            app:cardElevation="4dp"
-            app:strokeColor="#3338BDF8"
+            app:cardBackgroundColor="@color/call_surface_card"
+            app:cardCornerRadius="24dp"
+            app:cardElevation="0dp"
+            app:strokeColor="@color/call_card_stroke"
             app:strokeWidth="1dp"
             tools:visibility="visible">
 
@@ -272,18 +283,18 @@
                 android:layout_height="wrap_content"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:paddingStart="12dp"
+                android:paddingStart="16dp"
                 android:paddingTop="6dp"
                 android:paddingEnd="8dp"
                 android:paddingBottom="6dp">
 
                 <ImageView
                     android:id="@+id/audioStatusIcon"
-                    android:layout_width="18dp"
-                    android:layout_height="18dp"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
                     android:contentDescription="Ses Rotası"
                     android:src="@drawable/ic_transfer_iphone"
-                    app:tint="@color/neon_sky" />
+                    app:tint="@color/call_route_accent" />
 
                 <LinearLayout
                     android:layout_width="wrap_content"
@@ -297,22 +308,23 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:ellipsize="end"
+                        android:fontFamily="sans-serif-medium"
                         android:maxLines="1"
                         android:text="Görüşme iPhone'da"
-                        android:textColor="@color/neon_sky"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
+                        android:textColor="@color/call_route_accent"
+                        android:textSize="14sp" />
 
                     <TextView
                         android:id="@+id/audioStatusDetail"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:ellipsize="end"
-                        android:maxWidth="160dp"
+                        android:fontFamily="sans-serif"
+                        android:maxWidth="172dp"
                         android:maxLines="1"
                         android:text="Ses iPhone üzerinden"
-                        android:textColor="@color/call_text_slate"
-                        android:textSize="11sp" />
+                        android:textColor="@color/call_text_secondary"
+                        android:textSize="12sp" />
                 </LinearLayout>
 
                 <com.google.android.material.button.MaterialButton
@@ -320,17 +332,18 @@
                     style="@style/Widget.MaterialComponents.Button.OutlinedButton"
                     android:layout_width="wrap_content"
                     android:layout_height="48dp"
+                    android:fontFamily="sans-serif-medium"
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
                     android:paddingStart="16dp"
                     android:paddingEnd="16dp"
                     android:text="Redmi'ye al"
                     android:textAllCaps="false"
-                    android:textColor="@color/neon_sky"
+                    android:textColor="@color/call_route_accent"
                     android:textSize="12sp"
-                    android:textStyle="bold"
                     app:cornerRadius="24dp"
-                    app:strokeColor="@color/neon_sky" />
+                    app:strokeColor="@color/call_route_accent"
+                    app:strokeWidth="1dp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
@@ -350,24 +363,37 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toBottomOf="@id/topBarContainer">
 
-        <!-- 112dp Circular Contact Avatar -->
+        <!-- 112dp Circular Contact Avatar (76dp compact when waiting/held card visible) -->
         <com.google.android.material.card.MaterialCardView
             android:id="@+id/avatarContainer"
             android:layout_width="112dp"
             android:layout_height="112dp"
-            app:cardBackgroundColor="@color/call_glass_bg"
+            app:cardBackgroundColor="@color/call_btn_bg"
             app:cardCornerRadius="56dp"
-            app:cardElevation="8dp"
-            app:strokeColor="@color/call_glass_stroke"
-            app:strokeWidth="1.5dp">
+            app:cardElevation="0dp"
+            app:strokeColor="@color/call_card_stroke"
+            app:strokeWidth="1dp">
+
+            <TextView
+                android:id="@+id/contactInitial"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center"
+                android:importantForAccessibility="no"
+                android:includeFontPadding="false"
+                android:textColor="@color/call_on_action"
+                android:textSize="42sp"
+                android:visibility="gone" />
 
             <ImageView
                 android:id="@+id/contactPhoto"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
                 android:contentDescription="Kişi fotoğrafı"
-                android:scaleType="centerCrop"
-                android:src="@drawable/ic_person_avatar" />
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_person_avatar"
+                app:tint="@color/call_text_secondary" />
         </com.google.android.material.card.MaterialCardView>
 
         <!-- Hero Caller Name -->
@@ -377,11 +403,11 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="24dp"
             android:ellipsize="end"
+            android:fontFamily="sans-serif-medium"
             android:gravity="center"
             android:maxLines="2"
-            android:textColor="#FFFFFF"
-            android:textSize="30sp"
-            android:textStyle="bold"
+            android:textColor="@color/call_text_primary"
+            android:textSize="32sp"
             android:visibility="gone"
             tools:text="İlkay Turna"
             tools:visibility="visible" />
@@ -392,11 +418,12 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
+            android:fontFamily="sans-serif"
+            android:fontFeatureSettings="tnum"
             android:gravity="center"
-            android:letterSpacing="0.04"
-            android:textColor="@color/call_text_slate"
-            android:textSize="17sp"
-            android:textStyle="normal"
+            android:letterSpacing="0.03"
+            android:textColor="@color/call_text_secondary"
+            android:textSize="16sp"
             tools:text="+90 532 123 4567" />
 
     </LinearLayout>
@@ -413,7 +440,7 @@
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent">
 
-        <!-- ===== INCOMING CALL MODE (Large 72dp Decline & Answer Circles) ===== -->
+        <!-- ===== INCOMING CALL MODE (Large 76dp Decline & Answer Circles) ===== -->
         <LinearLayout
             android:id="@+id/incomingActions"
             android:layout_width="match_parent"
@@ -429,7 +456,7 @@
                 android:gravity="center"
                 android:orientation="horizontal">
 
-                <!-- Left: 72dp Decline Button -->
+                <!-- Left: 76dp Decline Button -->
                 <LinearLayout
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
@@ -449,26 +476,26 @@
                         android:padding="0dp"
                         app:backgroundTint="@color/call_decline"
                         app:cornerRadius="38dp"
-                        app:elevation="6dp"
+                        app:elevation="2dp"
                         app:icon="@drawable/ic_call_end"
                         app:iconGravity="textStart"
                         app:iconPadding="0dp"
-                        app:iconSize="34dp"
-                        app:iconTint="#FFFFFF"
-                        app:rippleColor="#40FFFFFF" />
+                        app:iconSize="32dp"
+                        app:iconTint="@color/call_on_action"
+                        app:rippleColor="@color/call_ripple_on_dark" />
 
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="10dp"
+                        android:fontFamily="sans-serif-medium"
                         android:importantForAccessibility="no"
                         android:text="Reddet"
-                        android:textColor="@color/call_decline"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
+                        android:textColor="@color/call_text_primary"
+                        android:textSize="14sp" />
                 </LinearLayout>
 
-                <!-- Right: 72dp Answer Button -->
+                <!-- Right: 76dp Answer Button -->
                 <LinearLayout
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
@@ -488,23 +515,23 @@
                         android:padding="0dp"
                         app:backgroundTint="@color/call_answer"
                         app:cornerRadius="38dp"
-                        app:elevation="6dp"
+                        app:elevation="2dp"
                         app:icon="@drawable/ic_call_answer"
                         app:iconGravity="textStart"
                         app:iconPadding="0dp"
-                        app:iconSize="34dp"
-                        app:iconTint="#FFFFFF"
-                        app:rippleColor="#40FFFFFF" />
+                        app:iconSize="32dp"
+                        app:iconTint="@color/call_on_action"
+                        app:rippleColor="@color/call_ripple_on_dark" />
 
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="10dp"
+                        android:fontFamily="sans-serif-medium"
                         android:importantForAccessibility="no"
                         android:text="Yanıtla"
-                        android:textColor="@color/call_answer"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
+                        android:textColor="@color/call_text_primary"
+                        android:textSize="14sp" />
                 </LinearLayout>
             </LinearLayout>
 
@@ -524,7 +551,7 @@
 
         </LinearLayout>
 
-        <!-- ===== ACTIVE CALL MODE (3x2 Grid OR DTMF Keypad, with centered 72dp Red End Call Button) ===== -->
+        <!-- ===== ACTIVE CALL MODE (3x2 64dp Grid OR DTMF Keypad, with centered 72dp Red End Call Button) ===== -->
         <LinearLayout
             android:id="@+id/activeControls"
             android:layout_width="match_parent"
@@ -533,7 +560,7 @@
             android:orientation="vertical"
             tools:visibility="visible">
 
-            <!-- 3x2 Symmetrical Grid of 56dp Glass Action Buttons -->
+            <!-- 3x2 Symmetrical Grid of 64dp Circular Action Buttons -->
             <LinearLayout
                 android:id="@+id/controlsGrid"
                 android:layout_width="match_parent"
@@ -557,23 +584,24 @@
 
                         <com.google.android.material.button.MaterialButton
                             android:id="@+id/mute"
-                            android:layout_width="60dp"
-                            android:layout_height="60dp"
+                            android:layout_width="64dp"
+                            android:layout_height="64dp"
                             android:contentDescription="Sesi kapat"
                             android:insetLeft="0dp"
                             android:insetTop="0dp"
                             android:insetRight="0dp"
                             android:insetBottom="0dp"
                             android:padding="0dp"
-                            app:backgroundTint="@color/call_glass_bg"
-                            app:cornerRadius="30dp"
-                            app:elevation="2dp"
+                            app:backgroundTint="@color/call_btn_bg"
+                            app:cornerRadius="32dp"
+                            app:elevation="0dp"
                             app:icon="@drawable/ic_mic"
                             app:iconGravity="textStart"
                             app:iconPadding="0dp"
                             app:iconSize="26dp"
-                            app:iconTint="#FFFFFF"
-                            app:strokeColor="@color/call_glass_stroke"
+                            app:iconTint="@color/call_text_primary"
+                            app:rippleColor="@color/call_ripple_on_dark"
+                            app:strokeColor="@color/call_card_stroke"
                             app:strokeWidth="1dp" />
 
                         <TextView
@@ -581,9 +609,10 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="8dp"
+                            android:fontFamily="sans-serif-medium"
                             android:importantForAccessibility="no"
                             android:text="Sessiz"
-                            android:textColor="@color/call_text_slate"
+                            android:textColor="@color/call_text_secondary"
                             android:textSize="12sp" />
                     </LinearLayout>
 
@@ -597,23 +626,24 @@
 
                         <com.google.android.material.button.MaterialButton
                             android:id="@+id/keypadToggle"
-                            android:layout_width="60dp"
-                            android:layout_height="60dp"
+                            android:layout_width="64dp"
+                            android:layout_height="64dp"
                             android:contentDescription="Tuş takımını aç"
                             android:insetLeft="0dp"
                             android:insetTop="0dp"
                             android:insetRight="0dp"
                             android:insetBottom="0dp"
                             android:padding="0dp"
-                            app:backgroundTint="@color/call_glass_bg"
-                            app:cornerRadius="30dp"
-                            app:elevation="2dp"
+                            app:backgroundTint="@color/call_btn_bg"
+                            app:cornerRadius="32dp"
+                            app:elevation="0dp"
                             app:icon="@drawable/ic_dialpad_white"
                             app:iconGravity="textStart"
                             app:iconPadding="0dp"
                             app:iconSize="26dp"
-                            app:iconTint="#FFFFFF"
-                            app:strokeColor="@color/call_glass_stroke"
+                            app:iconTint="@color/call_text_primary"
+                            app:rippleColor="@color/call_ripple_on_dark"
+                            app:strokeColor="@color/call_card_stroke"
                             app:strokeWidth="1dp" />
 
                         <TextView
@@ -621,9 +651,10 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="8dp"
+                            android:fontFamily="sans-serif-medium"
                             android:importantForAccessibility="no"
                             android:text="Tuşlar"
-                            android:textColor="@color/call_text_slate"
+                            android:textColor="@color/call_text_secondary"
                             android:textSize="12sp" />
                     </LinearLayout>
 
@@ -637,23 +668,24 @@
 
                         <com.google.android.material.button.MaterialButton
                             android:id="@+id/speaker"
-                            android:layout_width="60dp"
-                            android:layout_height="60dp"
+                            android:layout_width="64dp"
+                            android:layout_height="64dp"
                             android:contentDescription="Hoparlör"
                             android:insetLeft="0dp"
                             android:insetTop="0dp"
                             android:insetRight="0dp"
                             android:insetBottom="0dp"
                             android:padding="0dp"
-                            app:backgroundTint="@color/call_glass_bg"
-                            app:cornerRadius="30dp"
-                            app:elevation="2dp"
+                            app:backgroundTint="@color/call_btn_bg"
+                            app:cornerRadius="32dp"
+                            app:elevation="0dp"
                             app:icon="@drawable/ic_volume_up"
                             app:iconGravity="textStart"
                             app:iconPadding="0dp"
                             app:iconSize="26dp"
-                            app:iconTint="#FFFFFF"
-                            app:strokeColor="@color/call_glass_stroke"
+                            app:iconTint="@color/call_text_primary"
+                            app:rippleColor="@color/call_ripple_on_dark"
+                            app:strokeColor="@color/call_card_stroke"
                             app:strokeWidth="1dp" />
 
                         <TextView
@@ -661,15 +693,16 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="8dp"
+                            android:fontFamily="sans-serif-medium"
                             android:importantForAccessibility="no"
                             android:text="Hoparlör"
-                            android:textColor="@color/call_text_slate"
+                            android:textColor="@color/call_text_secondary"
                             android:textSize="12sp" />
                     </LinearLayout>
 
                 </LinearLayout>
 
-                <!-- Row 2: Hold, iPhone Route, More Route -->
+                <!-- Row 2: Hold, iPhone Route, Minimize -->
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -687,23 +720,24 @@
 
                         <com.google.android.material.button.MaterialButton
                             android:id="@+id/holdButton"
-                            android:layout_width="60dp"
-                            android:layout_height="60dp"
+                            android:layout_width="64dp"
+                            android:layout_height="64dp"
                             android:contentDescription="Aramayı beklet"
                             android:insetLeft="0dp"
                             android:insetTop="0dp"
                             android:insetRight="0dp"
                             android:insetBottom="0dp"
                             android:padding="0dp"
-                            app:backgroundTint="@color/call_glass_bg"
-                            app:cornerRadius="30dp"
-                            app:elevation="2dp"
+                            app:backgroundTint="@color/call_btn_bg"
+                            app:cornerRadius="32dp"
+                            app:elevation="0dp"
                             app:icon="@drawable/ic_pause"
                             app:iconGravity="textStart"
                             app:iconPadding="0dp"
                             app:iconSize="26dp"
-                            app:iconTint="#FFFFFF"
-                            app:strokeColor="@color/call_glass_stroke"
+                            app:iconTint="@color/call_text_primary"
+                            app:rippleColor="@color/call_ripple_on_dark"
+                            app:strokeColor="@color/call_card_stroke"
                             app:strokeWidth="1dp" />
 
                         <TextView
@@ -711,9 +745,10 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="8dp"
+                            android:fontFamily="sans-serif-medium"
                             android:importantForAccessibility="no"
                             android:text="Beklet"
-                            android:textColor="@color/call_text_slate"
+                            android:textColor="@color/call_text_secondary"
                             android:textSize="12sp" />
                     </LinearLayout>
 
@@ -727,23 +762,24 @@
 
                         <com.google.android.material.button.MaterialButton
                             android:id="@+id/gridTransferButton"
-                            android:layout_width="60dp"
-                            android:layout_height="60dp"
+                            android:layout_width="64dp"
+                            android:layout_height="64dp"
                             android:contentDescription="Ses yolunu değiştir"
                             android:insetLeft="0dp"
                             android:insetTop="0dp"
                             android:insetRight="0dp"
                             android:insetBottom="0dp"
                             android:padding="0dp"
-                            app:backgroundTint="@color/call_glass_bg"
-                            app:cornerRadius="30dp"
-                            app:elevation="2dp"
+                            app:backgroundTint="@color/call_btn_bg"
+                            app:cornerRadius="32dp"
+                            app:elevation="0dp"
                             app:icon="@drawable/ic_transfer_iphone"
                             app:iconGravity="textStart"
                             app:iconPadding="0dp"
                             app:iconSize="26dp"
-                            app:iconTint="@color/neon_sky"
-                            app:strokeColor="@color/call_glass_stroke"
+                            app:iconTint="@color/call_route_accent"
+                            app:rippleColor="@color/call_ripple_on_dark"
+                            app:strokeColor="@color/call_card_stroke"
                             app:strokeWidth="1dp" />
 
                         <TextView
@@ -751,9 +787,10 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="8dp"
+                            android:fontFamily="sans-serif-medium"
                             android:importantForAccessibility="no"
                             android:text="Ses Aktar"
-                            android:textColor="@color/neon_sky"
+                            android:textColor="@color/call_route_accent"
                             android:textSize="12sp" />
                     </LinearLayout>
 
@@ -767,23 +804,24 @@
 
                         <com.google.android.material.button.MaterialButton
                             android:id="@+id/moreButton"
-                            android:layout_width="60dp"
-                            android:layout_height="60dp"
+                            android:layout_width="64dp"
+                            android:layout_height="64dp"
                             android:contentDescription="Arama ekranını küçült"
                             android:insetLeft="0dp"
                             android:insetTop="0dp"
                             android:insetRight="0dp"
                             android:insetBottom="0dp"
                             android:padding="0dp"
-                            app:backgroundTint="@color/call_glass_bg"
-                            app:cornerRadius="30dp"
-                            app:elevation="2dp"
+                            app:backgroundTint="@color/call_btn_bg"
+                            app:cornerRadius="32dp"
+                            app:elevation="0dp"
                             app:icon="@drawable/ic_pb_minimize"
                             app:iconGravity="textStart"
                             app:iconPadding="0dp"
                             app:iconSize="26dp"
-                            app:iconTint="#FFFFFF"
-                            app:strokeColor="@color/call_glass_stroke"
+                            app:iconTint="@color/call_text_primary"
+                            app:rippleColor="@color/call_ripple_on_dark"
+                            app:strokeColor="@color/call_card_stroke"
                             app:strokeWidth="1dp" />
 
                         <TextView
@@ -791,9 +829,10 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="8dp"
+                            android:fontFamily="sans-serif-medium"
                             android:importantForAccessibility="no"
                             android:text="Küçült"
-                            android:textColor="@color/call_text_slate"
+                            android:textColor="@color/call_text_secondary"
                             android:textSize="12sp" />
                     </LinearLayout>
 
@@ -821,18 +860,21 @@
                         android:layout_width="64dp"
                         android:layout_height="64dp"
                         android:layout_margin="6dp"
+                        android:fontFamily="sans-serif-medium"
+                        android:fontFeatureSettings="tnum"
                         android:insetLeft="0dp"
                         android:insetTop="0dp"
                         android:insetRight="0dp"
                         android:insetBottom="0dp"
                         android:padding="0dp"
                         android:text="1"
-                        android:textColor="#FFFFFF"
+                        android:textColor="@color/call_text_primary"
                         android:textSize="24sp"
-                        android:textStyle="bold"
-                        app:backgroundTint="@color/call_glass_bg"
+                        app:backgroundTint="@color/call_btn_bg"
                         app:cornerRadius="32dp"
-                        app:strokeColor="@color/call_glass_stroke"
+                        app:elevation="0dp"
+                        app:rippleColor="@color/call_ripple_on_dark"
+                        app:strokeColor="@color/call_card_stroke"
                         app:strokeWidth="1dp" />
 
                     <com.google.android.material.button.MaterialButton
@@ -840,18 +882,21 @@
                         android:layout_width="64dp"
                         android:layout_height="64dp"
                         android:layout_margin="6dp"
+                        android:fontFamily="sans-serif-medium"
+                        android:fontFeatureSettings="tnum"
                         android:insetLeft="0dp"
                         android:insetTop="0dp"
                         android:insetRight="0dp"
                         android:insetBottom="0dp"
                         android:padding="0dp"
                         android:text="2"
-                        android:textColor="#FFFFFF"
+                        android:textColor="@color/call_text_primary"
                         android:textSize="24sp"
-                        android:textStyle="bold"
-                        app:backgroundTint="@color/call_glass_bg"
+                        app:backgroundTint="@color/call_btn_bg"
                         app:cornerRadius="32dp"
-                        app:strokeColor="@color/call_glass_stroke"
+                        app:elevation="0dp"
+                        app:rippleColor="@color/call_ripple_on_dark"
+                        app:strokeColor="@color/call_card_stroke"
                         app:strokeWidth="1dp" />
 
                     <com.google.android.material.button.MaterialButton
@@ -859,18 +904,21 @@
                         android:layout_width="64dp"
                         android:layout_height="64dp"
                         android:layout_margin="6dp"
+                        android:fontFamily="sans-serif-medium"
+                        android:fontFeatureSettings="tnum"
                         android:insetLeft="0dp"
                         android:insetTop="0dp"
                         android:insetRight="0dp"
                         android:insetBottom="0dp"
                         android:padding="0dp"
                         android:text="3"
-                        android:textColor="#FFFFFF"
+                        android:textColor="@color/call_text_primary"
                         android:textSize="24sp"
-                        android:textStyle="bold"
-                        app:backgroundTint="@color/call_glass_bg"
+                        app:backgroundTint="@color/call_btn_bg"
                         app:cornerRadius="32dp"
-                        app:strokeColor="@color/call_glass_stroke"
+                        app:elevation="0dp"
+                        app:rippleColor="@color/call_ripple_on_dark"
+                        app:strokeColor="@color/call_card_stroke"
                         app:strokeWidth="1dp" />
                 </LinearLayout>
 
@@ -884,18 +932,21 @@
                         android:layout_width="64dp"
                         android:layout_height="64dp"
                         android:layout_margin="6dp"
+                        android:fontFamily="sans-serif-medium"
+                        android:fontFeatureSettings="tnum"
                         android:insetLeft="0dp"
                         android:insetTop="0dp"
                         android:insetRight="0dp"
                         android:insetBottom="0dp"
                         android:padding="0dp"
                         android:text="4"
-                        android:textColor="#FFFFFF"
+                        android:textColor="@color/call_text_primary"
                         android:textSize="24sp"
-                        android:textStyle="bold"
-                        app:backgroundTint="@color/call_glass_bg"
+                        app:backgroundTint="@color/call_btn_bg"
                         app:cornerRadius="32dp"
-                        app:strokeColor="@color/call_glass_stroke"
+                        app:elevation="0dp"
+                        app:rippleColor="@color/call_ripple_on_dark"
+                        app:strokeColor="@color/call_card_stroke"
                         app:strokeWidth="1dp" />
 
                     <com.google.android.material.button.MaterialButton
@@ -903,18 +954,21 @@
                         android:layout_width="64dp"
                         android:layout_height="64dp"
                         android:layout_margin="6dp"
+                        android:fontFamily="sans-serif-medium"
+                        android:fontFeatureSettings="tnum"
                         android:insetLeft="0dp"
                         android:insetTop="0dp"
                         android:insetRight="0dp"
                         android:insetBottom="0dp"
                         android:padding="0dp"
                         android:text="5"
-                        android:textColor="#FFFFFF"
+                        android:textColor="@color/call_text_primary"
                         android:textSize="24sp"
-                        android:textStyle="bold"
-                        app:backgroundTint="@color/call_glass_bg"
+                        app:backgroundTint="@color/call_btn_bg"
                         app:cornerRadius="32dp"
-                        app:strokeColor="@color/call_glass_stroke"
+                        app:elevation="0dp"
+                        app:rippleColor="@color/call_ripple_on_dark"
+                        app:strokeColor="@color/call_card_stroke"
                         app:strokeWidth="1dp" />
 
                     <com.google.android.material.button.MaterialButton
@@ -922,18 +976,21 @@
                         android:layout_width="64dp"
                         android:layout_height="64dp"
                         android:layout_margin="6dp"
+                        android:fontFamily="sans-serif-medium"
+                        android:fontFeatureSettings="tnum"
                         android:insetLeft="0dp"
                         android:insetTop="0dp"
                         android:insetRight="0dp"
                         android:insetBottom="0dp"
                         android:padding="0dp"
                         android:text="6"
-                        android:textColor="#FFFFFF"
+                        android:textColor="@color/call_text_primary"
                         android:textSize="24sp"
-                        android:textStyle="bold"
-                        app:backgroundTint="@color/call_glass_bg"
+                        app:backgroundTint="@color/call_btn_bg"
                         app:cornerRadius="32dp"
-                        app:strokeColor="@color/call_glass_stroke"
+                        app:elevation="0dp"
+                        app:rippleColor="@color/call_ripple_on_dark"
+                        app:strokeColor="@color/call_card_stroke"
                         app:strokeWidth="1dp" />
                 </LinearLayout>
 
@@ -947,18 +1004,21 @@
                         android:layout_width="64dp"
                         android:layout_height="64dp"
                         android:layout_margin="6dp"
+                        android:fontFamily="sans-serif-medium"
+                        android:fontFeatureSettings="tnum"
                         android:insetLeft="0dp"
                         android:insetTop="0dp"
                         android:insetRight="0dp"
                         android:insetBottom="0dp"
                         android:padding="0dp"
                         android:text="7"
-                        android:textColor="#FFFFFF"
+                        android:textColor="@color/call_text_primary"
                         android:textSize="24sp"
-                        android:textStyle="bold"
-                        app:backgroundTint="@color/call_glass_bg"
+                        app:backgroundTint="@color/call_btn_bg"
                         app:cornerRadius="32dp"
-                        app:strokeColor="@color/call_glass_stroke"
+                        app:elevation="0dp"
+                        app:rippleColor="@color/call_ripple_on_dark"
+                        app:strokeColor="@color/call_card_stroke"
                         app:strokeWidth="1dp" />
 
                     <com.google.android.material.button.MaterialButton
@@ -966,18 +1026,21 @@
                         android:layout_width="64dp"
                         android:layout_height="64dp"
                         android:layout_margin="6dp"
+                        android:fontFamily="sans-serif-medium"
+                        android:fontFeatureSettings="tnum"
                         android:insetLeft="0dp"
                         android:insetTop="0dp"
                         android:insetRight="0dp"
                         android:insetBottom="0dp"
                         android:padding="0dp"
                         android:text="8"
-                        android:textColor="#FFFFFF"
+                        android:textColor="@color/call_text_primary"
                         android:textSize="24sp"
-                        android:textStyle="bold"
-                        app:backgroundTint="@color/call_glass_bg"
+                        app:backgroundTint="@color/call_btn_bg"
                         app:cornerRadius="32dp"
-                        app:strokeColor="@color/call_glass_stroke"
+                        app:elevation="0dp"
+                        app:rippleColor="@color/call_ripple_on_dark"
+                        app:strokeColor="@color/call_card_stroke"
                         app:strokeWidth="1dp" />
 
                     <com.google.android.material.button.MaterialButton
@@ -985,18 +1048,21 @@
                         android:layout_width="64dp"
                         android:layout_height="64dp"
                         android:layout_margin="6dp"
+                        android:fontFamily="sans-serif-medium"
+                        android:fontFeatureSettings="tnum"
                         android:insetLeft="0dp"
                         android:insetTop="0dp"
                         android:insetRight="0dp"
                         android:insetBottom="0dp"
                         android:padding="0dp"
                         android:text="9"
-                        android:textColor="#FFFFFF"
+                        android:textColor="@color/call_text_primary"
                         android:textSize="24sp"
-                        android:textStyle="bold"
-                        app:backgroundTint="@color/call_glass_bg"
+                        app:backgroundTint="@color/call_btn_bg"
                         app:cornerRadius="32dp"
-                        app:strokeColor="@color/call_glass_stroke"
+                        app:elevation="0dp"
+                        app:rippleColor="@color/call_ripple_on_dark"
+                        app:strokeColor="@color/call_card_stroke"
                         app:strokeWidth="1dp" />
                 </LinearLayout>
 
@@ -1010,18 +1076,21 @@
                         android:layout_width="64dp"
                         android:layout_height="64dp"
                         android:layout_margin="6dp"
+                        android:fontFamily="sans-serif-medium"
+                        android:fontFeatureSettings="tnum"
                         android:insetLeft="0dp"
                         android:insetTop="0dp"
                         android:insetRight="0dp"
                         android:insetBottom="0dp"
                         android:padding="0dp"
                         android:text="*"
-                        android:textColor="#FFFFFF"
+                        android:textColor="@color/call_text_primary"
                         android:textSize="24sp"
-                        android:textStyle="bold"
-                        app:backgroundTint="@color/call_glass_bg"
+                        app:backgroundTint="@color/call_btn_bg"
                         app:cornerRadius="32dp"
-                        app:strokeColor="@color/call_glass_stroke"
+                        app:elevation="0dp"
+                        app:rippleColor="@color/call_ripple_on_dark"
+                        app:strokeColor="@color/call_card_stroke"
                         app:strokeWidth="1dp" />
 
                     <com.google.android.material.button.MaterialButton
@@ -1029,18 +1098,21 @@
                         android:layout_width="64dp"
                         android:layout_height="64dp"
                         android:layout_margin="6dp"
+                        android:fontFamily="sans-serif-medium"
+                        android:fontFeatureSettings="tnum"
                         android:insetLeft="0dp"
                         android:insetTop="0dp"
                         android:insetRight="0dp"
                         android:insetBottom="0dp"
                         android:padding="0dp"
                         android:text="0"
-                        android:textColor="#FFFFFF"
+                        android:textColor="@color/call_text_primary"
                         android:textSize="24sp"
-                        android:textStyle="bold"
-                        app:backgroundTint="@color/call_glass_bg"
+                        app:backgroundTint="@color/call_btn_bg"
                         app:cornerRadius="32dp"
-                        app:strokeColor="@color/call_glass_stroke"
+                        app:elevation="0dp"
+                        app:rippleColor="@color/call_ripple_on_dark"
+                        app:strokeColor="@color/call_card_stroke"
                         app:strokeWidth="1dp" />
 
                     <com.google.android.material.button.MaterialButton
@@ -1048,18 +1120,21 @@
                         android:layout_width="64dp"
                         android:layout_height="64dp"
                         android:layout_margin="6dp"
+                        android:fontFamily="sans-serif-medium"
+                        android:fontFeatureSettings="tnum"
                         android:insetLeft="0dp"
                         android:insetTop="0dp"
                         android:insetRight="0dp"
                         android:insetBottom="0dp"
                         android:padding="0dp"
                         android:text="#"
-                        android:textColor="#FFFFFF"
+                        android:textColor="@color/call_text_primary"
                         android:textSize="24sp"
-                        android:textStyle="bold"
-                        app:backgroundTint="@color/call_glass_bg"
+                        app:backgroundTint="@color/call_btn_bg"
                         app:cornerRadius="32dp"
-                        app:strokeColor="@color/call_glass_stroke"
+                        app:elevation="0dp"
+                        app:rippleColor="@color/call_ripple_on_dark"
+                        app:strokeColor="@color/call_card_stroke"
                         app:strokeWidth="1dp" />
                 </LinearLayout>
 
@@ -1067,19 +1142,21 @@
                     android:id="@+id/dtmfHide"
                     style="@style/Widget.MaterialComponents.Button.TextButton"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
+                    android:layout_height="48dp"
                     android:layout_marginTop="8dp"
+                    android:fontFamily="sans-serif-medium"
                     android:text="Tuşları Gizle"
-                    android:textColor="@color/call_text_slate"
-                    android:textSize="13sp" />
+                    android:textAllCaps="false"
+                    android:textColor="@color/call_text_secondary"
+                    android:textSize="14sp" />
 
             </LinearLayout>
 
-            <!-- Centered Large 76dp Red End Call Button -->
+            <!-- Centered Large 72dp Red End Call Button -->
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/hangup"
-                android:layout_width="76dp"
-                android:layout_height="76dp"
+                android:layout_width="72dp"
+                android:layout_height="72dp"
                 android:layout_marginTop="24dp"
                 android:contentDescription="Görüşmeyi bitir"
                 android:insetLeft="0dp"
@@ -1088,14 +1165,14 @@
                 android:insetBottom="0dp"
                 android:padding="0dp"
                 app:backgroundTint="@color/call_decline"
-                app:cornerRadius="38dp"
-                app:elevation="8dp"
+                app:cornerRadius="36dp"
+                app:elevation="2dp"
                 app:icon="@drawable/ic_call_end"
                 app:iconGravity="textStart"
                 app:iconPadding="0dp"
-                app:iconSize="34dp"
-                app:iconTint="#FFFFFF"
-                app:rippleColor="#40FFFFFF" />
+                app:iconSize="32dp"
+                app:iconTint="@color/call_on_action"
+                app:rippleColor="@color/call_ripple_on_dark" />
 
             <!-- Status / Transfer Help Subtitle -->
             <TextView
@@ -1105,9 +1182,10 @@
                 android:layout_marginStart="24dp"
                 android:layout_marginTop="16dp"
                 android:layout_marginEnd="24dp"
+                android:fontFamily="sans-serif"
                 android:gravity="center"
-                android:textColor="@color/call_text_slate"
-                android:textSize="13sp"
+                android:textColor="@color/call_text_secondary"
+                android:textSize="12sp"
                 tools:text="Görüşmeyi bu telefondan da sonlandırabilirsin." />
 
         </LinearLayout>

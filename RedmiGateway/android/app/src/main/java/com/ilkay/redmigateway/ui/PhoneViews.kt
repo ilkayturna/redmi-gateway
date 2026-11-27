@@ -1,5 +1,8 @@
 package com.ilkay.redmigateway.ui
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
@@ -10,12 +13,14 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.text.TextUtils
 import android.util.LruCache
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.widget.AbsListView
 import android.widget.FrameLayout
@@ -25,7 +30,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import com.ilkay.redmigateway.R
-import java.util.Locale
 
 /**
  * Rows, avatars and headers shared by the phone screens.
@@ -66,16 +70,6 @@ internal class PhoneViews(private val context: Context) {
     private val density = context.resources.displayMetrics.density
     private val photos = LruCache<String, Bitmap>(96)
     private val missingPhotos = HashSet<String>()
-    private val turkish = Locale("tr", "TR")
-
-    /**
-     * Avatar colours. Chosen to sit on the dark phone surface without glowing, while
-     * still holding 4.5:1 contrast against the white initial letter on top of them.
-     */
-    private val palette = intArrayOf(
-        0xFF3F6FD8.toInt(), 0xFF1B8A67.toInt(), 0xFF7A54C8.toInt(), 0xFFC2691F.toInt(),
-        0xFF4A8231.toInt(), 0xFFB94A62.toInt(), 0xFF227E96.toInt(), 0xFF8A6320.toInt()
-    )
 
     private val medium = Typeface.create("sans-serif-medium", Typeface.NORMAL)
 
@@ -91,6 +85,26 @@ internal class PhoneViews(private val context: Context) {
         val value = TypedValue()
         context.theme.resolveAttribute(attr, value, true)
         return ContextCompat.getDrawable(context, value.resourceId)
+    }
+
+    /** Rounded ripple drawable matching the concentric inner corner radius (12dp inside 16dp drawer). */
+    fun roundedRipple(radiusDp: Int, fillColorRes: Int? = null, strokeColorRes: Int? = null): Drawable {
+        val content = if (fillColorRes != null) {
+            GradientDrawable().apply {
+                cornerRadius = dp(radiusDp).toFloat()
+                setColor(color(fillColorRes))
+                if (strokeColorRes != null) {
+                    setStroke(dp(1), color(strokeColorRes))
+                }
+            }
+        } else {
+            null
+        }
+        val mask = GradientDrawable().apply {
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(Color.WHITE)
+        }
+        return RippleDrawable(ColorStateList.valueOf(color(R.color.pb_ripple)), content, mask)
     }
 
     fun avatar(size: Int = Metrics.AVATAR_SIZE): Avatar {
@@ -117,7 +131,7 @@ internal class PhoneViews(private val context: Context) {
     /** Photo when the contact has one, else the first letter on a colour of its own, else a person. */
     fun bindAvatar(avatar: Avatar, name: String?, photoUri: String?) {
         val bitmap = photoUri?.let(::photo)
-        val letter = name?.trim()?.firstOrNull { it.isLetterOrDigit() }
+        val letter = AvatarPalette.initialLetter(name)
         when {
             bitmap != null -> {
                 avatar.root.background = ColorDrawable(color(R.color.pb_surface_variant))
@@ -128,9 +142,9 @@ internal class PhoneViews(private val context: Context) {
                 avatar.image.scaleType = ImageView.ScaleType.CENTER_CROP
                 avatar.image.setImageBitmap(bitmap)
             }
-            letter != null && letter.isLetter() -> {
-                avatar.root.background = ColorDrawable(palette[(name.hashCode() and 0x7fffffff) % palette.size])
-                avatar.initial.text = letter.toString().uppercase(turkish)
+            letter != null && !name.isNullOrBlank() -> {
+                avatar.root.background = ColorDrawable(AvatarPalette.colorFor(context, name))
+                avatar.initial.text = letter
                 avatar.image.visibility = View.GONE
                 avatar.image.setImageDrawable(null)
             }
@@ -183,10 +197,11 @@ internal class PhoneViews(private val context: Context) {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        // Time sits on the name's baseline instead of floating in the middle of the row.
+        // Time sits on the name's baseline with tabular numerals so columns align crisply.
         val trailing = TextView(context).apply {
             textSize = 12f
             includeFontPadding = false
+            fontFeatureSettings = "tnum"
             setTextColor(color(R.color.text_secondary))
             visibility = View.GONE
         }
@@ -210,6 +225,7 @@ internal class PhoneViews(private val context: Context) {
         val subtitle = TextView(context).apply {
             textSize = 14f
             includeFontPadding = false
+            fontFeatureSettings = "tnum"
             setTextColor(color(R.color.text_secondary))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -227,14 +243,14 @@ internal class PhoneViews(private val context: Context) {
         header.addView(action, LinearLayout.LayoutParams(dp(Metrics.TOUCH_TARGET), dp(Metrics.TOUCH_TARGET)))
         root.addView(header, LinearLayout.LayoutParams(-1, -2))
 
-        // Samsung-style inline expandable action drawer: hidden until the user taps the row.
+        // Samsung One UI / Google Phone concentric inline drawer: 16dp outer, 4dp padding -> 12dp inner cells.
         val drawer = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
             setPadding(dp(4), dp(4), dp(4), dp(4))
             background = GradientDrawable().apply {
-                cornerRadius = dp(14).toFloat()
+                cornerRadius = dp(16).toFloat()
                 setColor(color(R.color.pb_surface_variant))
                 setStroke(dp(1), color(R.color.pb_divider))
             }
@@ -245,7 +261,7 @@ internal class PhoneViews(private val context: Context) {
                 gravity = Gravity.CENTER
                 minimumHeight = dp(52)
                 setPadding(dp(4), dp(8), dp(4), dp(8))
-                background = selectable(borderless = false)
+                background = roundedRipple(radiusDp = 12)
                 isClickable = true
                 isFocusable = false
             }
@@ -266,10 +282,145 @@ internal class PhoneViews(private val context: Context) {
             DrawerAction(cell, cellIcon, cellLabel)
         }
         root.addView(drawer, LinearLayout.LayoutParams(-1, -2).apply {
-            setMargins(dp(Metrics.GUTTER), 0, dp(Metrics.GUTTER), dp(8))
+            setMargins(dp(Metrics.GUTTER), 0, dp(Metrics.GUTTER), dp(10))
         })
 
         return Row(root, header, avatar, title, icon, subtitle, trailing, action, drawer, drawerActions)
+    }
+
+    /** Applies subtle One UI tonal elevation lift to the currently expanded list row. */
+    private fun setRowExpandedVisual(row: Row, expanded: Boolean) {
+        if (expanded) {
+            row.root.setBackgroundColor(color(R.color.bg_card))
+            row.root.elevation = dp(1).toFloat()
+        } else {
+            row.root.background = null
+            row.root.elevation = 0f
+        }
+    }
+
+    /** Hard-resets a recycled or non-drawer row so no stale animator, height, or alpha ever leaks. */
+    fun resetDrawer(row: Row) {
+        (row.drawer.getTag(R.id.tag_drawer_animator) as? ValueAnimator)?.cancel()
+        row.drawer.setTag(R.id.tag_drawer_animator, null)
+        row.drawer.setTag(R.id.tag_drawer_key, null)
+        row.drawer.layoutParams.height = ViewGroup.LayoutParams.WRAP_CONTENT
+        row.drawer.alpha = 1f
+        row.drawer.visibility = View.GONE
+        setRowExpandedVisual(row, false)
+    }
+
+    /**
+     * Expands or collapses the inline row drawer with a 200ms height + alpha transition.
+     * Cancels any running animator first and resets recycled views instantaneously so fast
+     * ListView scrolling never leaves half-height or invisible drawers behind.
+     */
+    fun setDrawerExpanded(row: Row, itemKey: String, expanded: Boolean, animate: Boolean) {
+        val drawer = row.drawer
+        (drawer.getTag(R.id.tag_drawer_animator) as? ValueAnimator)?.cancel()
+        drawer.setTag(R.id.tag_drawer_animator, null)
+
+        val prevKey = drawer.getTag(R.id.tag_drawer_key) as? String
+        drawer.setTag(R.id.tag_drawer_key, itemKey)
+        setRowExpandedVisual(row, expanded)
+
+        val shouldAnimate = animate && prevKey == itemKey && !UiMotion.isReducedMotion(context)
+        if (!shouldAnimate) {
+            drawer.layoutParams.height = ViewGroup.LayoutParams.WRAP_CONTENT
+            drawer.alpha = 1f
+            drawer.visibility = if (expanded) View.VISIBLE else View.GONE
+            drawer.requestLayout()
+            return
+        }
+
+        if (expanded) {
+            if (drawer.visibility == View.VISIBLE && drawer.height > 0 && drawer.alpha == 1f) {
+                drawer.layoutParams.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                drawer.requestLayout()
+                return
+            }
+            val availableWidth = (row.root.width - dp(Metrics.GUTTER * 2)).coerceAtLeast(1)
+            drawer.measure(
+                View.MeasureSpec.makeMeasureSpec(availableWidth, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            )
+            val targetHeight = drawer.measuredHeight.coerceAtLeast(dp(60))
+            drawer.layoutParams.height = 0
+            drawer.alpha = 0f
+            drawer.visibility = View.VISIBLE
+            drawer.requestLayout()
+
+            val animator = ValueAnimator.ofInt(0, targetHeight).apply {
+                duration = UiMotion.DRAWER_DURATION_MS
+                interpolator = UiMotion.EASE_OUT
+                addUpdateListener { anim ->
+                    drawer.layoutParams.height = anim.animatedValue as Int
+                    drawer.alpha = anim.animatedFraction
+                    drawer.requestLayout()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    private var cancelled = false
+
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                        drawer.setTag(R.id.tag_drawer_animator, null)
+                        drawer.layoutParams.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                        drawer.alpha = 1f
+                    }
+
+                    override fun onAnimationEnd(animation: Animator) {
+                        drawer.setTag(R.id.tag_drawer_animator, null)
+                        if (!cancelled) {
+                            drawer.layoutParams.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                            drawer.alpha = 1f
+                            drawer.requestLayout()
+                        }
+                    }
+                })
+            }
+            drawer.setTag(R.id.tag_drawer_animator, animator)
+            animator.start()
+        } else {
+            val startHeight = drawer.height.takeIf { it > 0 } ?: drawer.measuredHeight
+            if (drawer.visibility != View.VISIBLE || startHeight <= 0) {
+                drawer.visibility = View.GONE
+                drawer.layoutParams.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                drawer.alpha = 1f
+                drawer.requestLayout()
+                return
+            }
+            val animator = ValueAnimator.ofInt(startHeight, 0).apply {
+                duration = UiMotion.DRAWER_DURATION_MS
+                interpolator = UiMotion.EASE_OUT
+                addUpdateListener { anim ->
+                    drawer.layoutParams.height = anim.animatedValue as Int
+                    drawer.alpha = 1f - anim.animatedFraction
+                    drawer.requestLayout()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    private var cancelled = false
+
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                        drawer.setTag(R.id.tag_drawer_animator, null)
+                        drawer.layoutParams.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                        drawer.alpha = 1f
+                    }
+
+                    override fun onAnimationEnd(animation: Animator) {
+                        drawer.setTag(R.id.tag_drawer_animator, null)
+                        if (!cancelled) {
+                            drawer.visibility = View.GONE
+                            drawer.layoutParams.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                            drawer.alpha = 1f
+                            drawer.requestLayout()
+                        }
+                    }
+                })
+            }
+            drawer.setTag(R.id.tag_drawer_animator, animator)
+            animator.start()
+        }
     }
 
     fun bindDrawerAction(

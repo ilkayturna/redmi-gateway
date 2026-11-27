@@ -26,12 +26,12 @@
     </style>
 
     <style name="Theme.RedmiGateway.Call" parent="Theme.MaterialComponents.DayNight.NoActionBar">
-        <item name="colorPrimary">@color/neon_sky</item>
-        <item name="colorPrimaryVariant">@color/call_bg_start</item>
-        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorPrimary">@color/call_route_accent</item>
+        <item name="colorPrimaryVariant">@color/call_surface_bg</item>
+        <item name="colorOnPrimary">@color/call_btn_active_fg</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
-        <item name="android:windowBackground">@drawable/bg_call_gradient</item>
+        <item name="android:windowBackground">@color/call_surface_bg</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowLightNavigationBar">false</item>
     </style>

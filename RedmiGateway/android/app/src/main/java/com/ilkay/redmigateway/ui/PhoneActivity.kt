@@ -62,6 +62,7 @@ import com.ilkay.redmigateway.service.IPhoneReachability
 import com.ilkay.redmigateway.sms.SmsSender
 import com.ilkay.redmigateway.telecom.CallManager
 import com.ilkay.redmigateway.telecom.CallUiState
+import java.text.Collator
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -82,7 +83,6 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
     private data class Recent(val number: String, val type: Int, val time: Long, val seconds: Long, val carrier: String?)
     private data class Message(val address: String, val body: String, val time: Long, val sent: Boolean, val failed: Boolean)
     private data class Header(val text: String)
-    private data class RecentEntry(val call: Recent, val count: Int)
     private data class Conversation(val address: String, val latest: Message)
 
     private enum class Tab(val itemId: Int, val title: String) {
@@ -124,6 +124,7 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
     private var keypadSaveChip: TextView? = null
     private var expandedRecentKey: String? = null
     private var expandedContactKey: String? = null
+    private var recentFilter = CallFilter.ALL
     private var navigatingInternally = false
     private var isResumedNow = false
 
@@ -355,13 +356,14 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
                 }
             }
         }
+        val collator = Collator.getInstance(turkish)
         return mergeContactRows(
             system = systemRows,
             synced = ContactResolver.getSyncedContacts(),
             seed = ContactResolver.getSeedContacts(),
             keyOf = ::numberKey,
         ).map { Person(it.name, it.number, it.label, it.photo, it.rawContactId) }
-            .sortedBy { it.name.lowercase(turkish) }
+            .sortedWith { a, b -> AlphabetIndex.compareNames(a.name, b.name, collator) }
     }
 
     private fun readRecents(): List<Recent> {
@@ -659,21 +661,18 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
     }
 
     private fun recentItems(): List<Any> {
-        // Consecutive calls with the same number, kind and day read as one line with a count.
-        val entries = ArrayList<RecentEntry>()
-        for (call in recents) {
-            val last = entries.lastOrNull()
-            if (last != null && numberKey(last.call.number) == numberKey(call.number) &&
-                kind(last.call.type) == kind(call.type) && dayNumber(last.call.time) == dayNumber(call.time)) {
-                entries[entries.lastIndex] = last.copy(count = last.count + 1)
-            } else {
-                entries.add(RecentEntry(call, 1))
-            }
-        }
+        val grouped = CallLogGrouper.group(
+            calls = recents,
+            filter = recentFilter,
+            numberKey = { numberKey(it.number) },
+            isHidden = { isHidden(it.number) },
+            isMissed = { kind(it.type) == Kind.MISSED },
+            dayKey = { dayNumber(it.time) },
+        )
         val items = ArrayList<Any>()
         var header: String? = null
-        for (entry in entries) {
-            val title = dayHeader(entry.call.time)
+        for (entry in grouped) {
+            val title = dayHeader(entry.latest.time)
             if (title != header) {
                 items.add(Header(title))
                 header = title
@@ -683,28 +682,194 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         return items
     }
 
+    private fun styleFilterChip(chip: TextView, selected: Boolean) {
+        chip.isSelected = selected
+        if (selected) {
+            chip.background = views.roundedRipple(radiusDp = 24, fillColorRes = R.color.accent)
+            chip.setTextColor(views.color(R.color.pb_on_accent))
+        } else {
+            chip.background = views.roundedRipple(
+                radiusDp = 24,
+                fillColorRes = R.color.pb_surface_variant,
+                strokeColorRes = R.color.pb_divider,
+            )
+            chip.setTextColor(views.color(R.color.text_primary))
+        }
+    }
+
+    private fun makeFilterChip(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        textSize = 14f
+        typeface = views.mediumTypeface()
+        fontFeatureSettings = "tnum"
+        includeFontPadding = false
+        gravity = Gravity.CENTER
+        minHeight = views.dp(48)
+        setPadding(views.dp(18), 0, views.dp(18), 0)
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { onClick() }
+    }
+
+    private fun toggleRowDrawer(
+        list: ListView,
+        tappedRow: PhoneViews.Row,
+        key: String,
+        prevKey: String?,
+        bindDrawer: (PhoneViews.Row) -> Unit,
+    ) {
+        if (prevKey != null && prevKey != key) {
+            for (i in 0 until list.childCount) {
+                val otherRow = list.getChildAt(i)?.tag as? PhoneViews.Row ?: continue
+                if (otherRow.drawer.getTag(R.id.tag_drawer_key) == prevKey) {
+                    views.setDrawerExpanded(otherRow, prevKey, expanded = false, animate = true)
+                    break
+                }
+            }
+        }
+        if (prevKey == key) {
+            views.setDrawerExpanded(tappedRow, key, expanded = false, animate = true)
+        } else {
+            bindDrawer(tappedRow)
+            views.setDrawerExpanded(tappedRow, key, expanded = true, animate = true)
+        }
+    }
+
     private fun showRecents() {
         if (!has(Manifest.permission.READ_CALL_LOG)) {
             return showEmpty(R.drawable.ic_pb_history, "Arama geçmişi için izin gerekli.", "İzin ver") { requestPermissionsIfNeeded() }
         }
-        if (recents.isEmpty()) return showEmpty(R.drawable.ic_pb_history, if (loaded) "Henüz arama yok." else "")
-        lateinit var adapter: RowAdapter
-        adapter = RowAdapter(recentItems()) { row, item ->
-            bindRecent(row, item as RecentEntry) { adapter.notifyDataSetChanged() }
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val chipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(views.dp(16), views.dp(4), views.dp(16), views.dp(8))
         }
+        lateinit var update: () -> Unit
+        val allChip = makeFilterChip("Tümü") {
+            if (recentFilter != CallFilter.ALL) {
+                recentFilter = CallFilter.ALL
+                expandedRecentKey = null
+                update()
+            }
+        }
+        val missedChip = makeFilterChip("Cevapsız") {
+            if (recentFilter != CallFilter.MISSED) {
+                recentFilter = CallFilter.MISSED
+                expandedRecentKey = null
+                update()
+            }
+        }
+        chipRow.addView(allChip, LinearLayout.LayoutParams(-2, views.dp(48)))
+        chipRow.addView(missedChip, LinearLayout.LayoutParams(-2, views.dp(48)).apply { marginStart = views.dp(8) })
+        column.addView(chipRow, LinearLayout.LayoutParams(-1, -2))
+
+        val bodyFrame = FrameLayout(this)
         val list = listView()
+        lateinit var adapter: RowAdapter
+        @Suppress("UNCHECKED_CAST")
+        adapter = RowAdapter(emptyList()) { row, item ->
+            bindRecent(row, item as GroupedCall<Recent>, list)
+        }
         list.adapter = adapter
-        binding.phoneContent.addView(list)
-        contentUpdater = {
-            adapter.items = recentItems()
+        bodyFrame.addView(list, FrameLayout.LayoutParams(-1, -1))
+
+        val emptyColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(views.dp(40), 0, views.dp(40), views.dp(72))
+            visibility = View.GONE
+        }
+        val emptyBadge = FrameLayout(this).apply {
+            background = ContextCompat.getDrawable(this@PhoneActivity, R.drawable.pb_empty_circle)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val emptyIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_pb_history)
+            imageTintList = ColorStateList.valueOf(views.color(R.color.text_muted))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        emptyBadge.addView(emptyIcon, FrameLayout.LayoutParams(views.dp(40), views.dp(40), Gravity.CENTER))
+        emptyColumn.addView(emptyBadge, LinearLayout.LayoutParams(views.dp(88), views.dp(88)))
+        val emptyText = TextView(this).apply {
+            textSize = 15f
+            maxLines = 3
+            gravity = Gravity.CENTER
+            setTextColor(views.color(R.color.text_secondary))
+            setPadding(0, views.dp(20), 0, 0)
+        }
+        emptyColumn.addView(emptyText)
+        bodyFrame.addView(emptyColumn, FrameLayout.LayoutParams(-1, -1))
+        column.addView(bodyFrame, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        update = {
+            val missedTotal = CallLogGrouper.missedCount(recents) { kind(it.type) == Kind.MISSED }
+            allChip.text = "Tümü"
+            allChip.contentDescription = if (recentFilter == CallFilter.ALL) "Tüm aramalar, seçili" else "Tüm aramalar"
+            missedChip.text = if (missedTotal > 0) "Cevapsız · $missedTotal" else "Cevapsız"
+            missedChip.contentDescription = if (recentFilter == CallFilter.MISSED) {
+                "${missedChip.text}, seçili"
+            } else {
+                missedChip.text
+            }
+            styleFilterChip(allChip, recentFilter == CallFilter.ALL)
+            styleFilterChip(missedChip, recentFilter == CallFilter.MISSED)
+
+            val items = recentItems()
+            adapter.items = items
             adapter.notifyDataSetChanged()
+            val isEmpty = items.isEmpty()
+            list.visibility = visibleIf(!isEmpty)
+            emptyColumn.visibility = visibleIf(isEmpty)
+            if (isEmpty) {
+                emptyIcon.setImageResource(
+                    if (recentFilter == CallFilter.MISSED) R.drawable.ic_pb_call_missed else R.drawable.ic_pb_history
+                )
+                emptyText.text = when {
+                    !loaded -> ""
+                    recentFilter == CallFilter.MISSED -> "Cevapsız arama yok"
+                    else -> "Henüz arama yok."
+                }
+            }
+        }
+        update()
+        binding.phoneContent.addView(column, FrameLayout.LayoutParams(-1, -1))
+        contentUpdater = { update() }
+    }
+
+    private fun recentExpandKey(entry: GroupedCall<Recent>): String = "${entry.latest.time}|${numberKey(entry.latest.number)}"
+
+    private fun bindRecentDrawer(row: PhoneViews.Row, call: Recent, person: Person?, name: String, key: String) {
+        views.bindDrawerAction(row.drawerActions[0], R.drawable.ic_pb_call, "Ara", R.color.status_good, "$name ara") {
+            expandedRecentKey = null
+            views.setDrawerExpanded(row, key, expanded = false, animate = false)
+            callNumber(call.number)
+        }
+        views.bindDrawerAction(row.drawerActions[1], R.drawable.ic_pb_message, "Mesaj", R.color.accent, "$name kişisine mesaj yaz") {
+            expandedRecentKey = null
+            views.setDrawerExpanded(row, key, expanded = false, animate = false)
+            openConversation(call.number)
+        }
+        if (person == null) {
+            views.bindDrawerAction(row.drawerActions[2], R.drawable.ic_pb_person_add, "Kaydet", R.color.text_primary, "Kişilere kaydet") {
+                expandedRecentKey = null
+                views.setDrawerExpanded(row, key, expanded = false, animate = false)
+                showSaveContactDialog(call.number)
+            }
+        } else {
+            views.bindDrawerAction(row.drawerActions[2], R.drawable.ic_pb_person, "Kişi", R.color.text_primary, "$name kişi ayrıntıları") {
+                expandedRecentKey = null
+                views.setDrawerExpanded(row, key, expanded = false, animate = false)
+                showContactDetailSheet(call.number, person)
+            }
+        }
+        views.bindDrawerAction(row.drawerActions[3], R.drawable.ic_pb_copy, "Kopyala", R.color.text_secondary, "Numarayı kopyala") {
+            copyNumber(call.number)
         }
     }
 
-    private fun recentExpandKey(entry: RecentEntry): String = "${entry.call.time}|${numberKey(entry.call.number)}"
-
-    private fun bindRecent(row: PhoneViews.Row, entry: RecentEntry, onToggle: () -> Unit) {
-        val call = entry.call
+    private fun bindRecent(row: PhoneViews.Row, entry: GroupedCall<Recent>, list: ListView) {
+        val call = entry.latest
         val hidden = isHidden(call.number)
         val person = if (hidden) null else contactFor(call.number)
         val name = nameFor(call.number)
@@ -745,8 +910,11 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
             row.action.contentDescription = "$name ayrıntıları"
             row.action.setOnClickListener { showContactDetailSheet(call.number, person) }
             row.header.setOnClickListener {
-                expandedRecentKey = if (expandedRecentKey == key) null else key
-                onToggle()
+                val prevKey = expandedRecentKey
+                expandedRecentKey = if (prevKey == key) null else key
+                toggleRowDrawer(list, row, key, prevKey) { targetRow ->
+                    bindRecentDrawer(targetRow, call, person, name, key)
+                }
             }
             row.header.isClickable = true
         } else {
@@ -757,37 +925,10 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         }
 
         if (expanded) {
-            row.drawer.visibility = View.VISIBLE
-            views.bindDrawerAction(row.drawerActions[0], R.drawable.ic_pb_call, "Ara", R.color.pb_call_green, "$name ara") {
-                expandedRecentKey = null
-                onToggle()
-                callNumber(call.number)
-            }
-            views.bindDrawerAction(row.drawerActions[1], R.drawable.ic_pb_message, "Mesaj", R.color.accent, "$name kişisine mesaj yaz") {
-                expandedRecentKey = null
-                onToggle()
-                openConversation(call.number)
-            }
-            if (person == null) {
-                views.bindDrawerAction(row.drawerActions[2], R.drawable.ic_pb_person_add, "Kaydet", R.color.text_primary, "Kişilere kaydet") {
-                    expandedRecentKey = null
-                    onToggle()
-                    showSaveContactDialog(call.number)
-                }
-            } else {
-                views.bindDrawerAction(row.drawerActions[2], R.drawable.ic_pb_person, "Kişi", R.color.text_primary, "$name kişi ayrıntıları") {
-                    expandedRecentKey = null
-                    onToggle()
-                    showContactDetailSheet(call.number, person)
-                }
-            }
-            views.bindDrawerAction(row.drawerActions[3], R.drawable.ic_pb_copy, "Kopyala", R.color.text_secondary, "Numarayı kopyala") {
-                copyNumber(call.number)
-            }
-        } else {
-            row.drawer.visibility = View.GONE
+            bindRecentDrawer(row, call, person, name, key)
         }
-        row.header.contentDescription = "$name, ${parts.joinToString(", ")}, ${timeLabel(call.time)}"
+        views.setDrawerExpanded(row, key, expanded, animate = false)
+        row.header.contentDescription = "${row.title.text}, ${parts.joinToString(", ")}, ${timeLabel(call.time)}"
     }
 
     private fun callTypeLabel(type: Int): String = when (type) {
@@ -809,26 +950,27 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
 
     // Contacts
 
-    private fun contactItems(): List<Any> {
+    private fun contactItemsWithIndex(): Pair<List<Any>, Map<String, Int>> {
         val query = contactQuery.trim().lowercase(turkish)
         val digits = query.filter(Char::isDigit)
         val filtered = if (query.isEmpty()) contacts else contacts.filter {
             it.name.lowercase(turkish).contains(query) ||
                 (digits.length >= 2 && it.number.filter(Char::isDigit).contains(digits))
         }
-        if (query.isNotEmpty()) return filtered
+        if (query.isNotEmpty()) return filtered to emptyMap()
         val items = ArrayList<Any>()
+        val sectionPositions = LinkedHashMap<String, Int>()
         var header: String? = null
         for (person in filtered) {
-            val first = person.name.trim().firstOrNull()
-            val letter = if (first != null && first.isLetter()) first.toString().uppercase(turkish) else "#"
+            val letter = AlphabetIndex.bucketFor(person.name)
             if (letter != header) {
+                sectionPositions[letter] = items.size
                 items.add(Header(letter))
                 header = letter
             }
             items.add(person)
         }
-        return items
+        return items to sectionPositions
     }
 
     private fun showContacts() {
@@ -847,7 +989,9 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
             setHintTextColor(views.color(R.color.text_muted))
             setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_pb_search, 0, 0, 0)
             compoundDrawablePadding = views.dp(12)
-            compoundDrawableTintList = ColorStateList.valueOf(views.color(R.color.text_muted))
+            androidx.core.widget.TextViewCompat.setCompoundDrawableTintList(
+                this, ColorStateList.valueOf(views.color(R.color.text_muted))
+            )
             setPadding(views.dp(16), 0, views.dp(16), 0)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PERSON_NAME
             setText(contactQuery)
@@ -863,16 +1007,94 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
             setPadding(views.dp(24), views.dp(40), views.dp(24), 0)
         }
         column.addView(empty, LinearLayout.LayoutParams(-1, -2))
-        lateinit var adapter: RowAdapter
-        adapter = RowAdapter(contactItems()) { row, item ->
-            bindContact(row, item as Person) { adapter.notifyDataSetChanged() }
-        }
+
+        val listArea = FrameLayout(this)
         val list = listView()
+        lateinit var adapter: RowAdapter
+        adapter = RowAdapter(emptyList()) { row, item ->
+            bindContact(row, item as Person, list)
+        }
         list.adapter = adapter
-        column.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+        listArea.addView(list, FrameLayout.LayoutParams(-1, -1))
+
+        var sectionPositions: Map<String, Int> = emptyMap()
+        val indexPill = TextView(this).apply {
+            textSize = 22f
+            typeface = views.mediumTypeface()
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+            setTextColor(views.color(R.color.pb_on_accent))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(views.color(R.color.accent))
+            }
+            elevation = views.dp(4).toFloat()
+            visibility = View.GONE
+            alpha = 0f
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        listArea.addView(indexPill, FrameLayout.LayoutParams(views.dp(52), views.dp(52), Gravity.END or Gravity.TOP).apply {
+            marginEnd = views.dp(44)
+        })
+
+        val scrubber = AlphabetIndexView(this).apply {
+            setPadding(views.dp(4), views.dp(4), views.dp(4), views.dp(4))
+            onLetterSelected = { letter, centerYInView ->
+                AlphabetIndex.targetPosition(letter, sectionPositions)?.let { pos ->
+                    list.setSelection(pos)
+                }
+                indexPill.text = letter
+                val maxY = (listArea.height - views.dp(60)).coerceAtLeast(views.dp(8)).toFloat()
+                indexPill.translationY = (top + centerYInView - views.dp(26)).coerceIn(views.dp(8).toFloat(), maxY)
+                if (indexPill.visibility != View.VISIBLE || indexPill.alpha < 1f) {
+                    indexPill.animate().cancel()
+                    indexPill.visibility = View.VISIBLE
+                    if (UiMotion.isReducedMotion(this@PhoneActivity)) {
+                        indexPill.alpha = 1f
+                    } else {
+                        indexPill.animate()
+                            .alpha(1f)
+                            .setDuration(UiMotion.INDEX_PILL_DURATION_MS)
+                            .setInterpolator(UiMotion.EASE_OUT)
+                            .start()
+                    }
+                }
+            }
+            onScrubEnd = {
+                indexPill.animate().cancel()
+                if (UiMotion.isReducedMotion(this@PhoneActivity)) {
+                    indexPill.alpha = 0f
+                    indexPill.visibility = View.GONE
+                } else {
+                    indexPill.animate()
+                        .alpha(0f)
+                        .setDuration(UiMotion.INDEX_PILL_DURATION_MS)
+                        .setInterpolator(UiMotion.EASE_OUT)
+                        .withEndAction { indexPill.visibility = View.GONE }
+                        .start()
+                }
+            }
+        }
+        listArea.addView(scrubber, FrameLayout.LayoutParams(views.dp(32), -1, Gravity.END).apply {
+            topMargin = views.dp(8)
+            bottomMargin = views.dp(88)
+        })
+        column.addView(listArea, LinearLayout.LayoutParams(-1, 0, 1f))
+
         fun update() {
-            adapter.items = contactItems()
+            val (items, sections) = contactItemsWithIndex()
+            sectionPositions = sections
+            adapter.items = items
             adapter.notifyDataSetChanged()
+            val showScrubber = contactQuery.isBlank() && contacts.size >= 12
+            scrubber.visibility = visibleIf(showScrubber)
+            if (!showScrubber) {
+                indexPill.animate().cancel()
+                indexPill.alpha = 0f
+                indexPill.visibility = View.GONE
+            }
+            // Reserve right padding when scrubber is visible so it never overlaps the (i) info button.
+            list.setPadding(0, views.dp(4), if (showScrubber) views.dp(28) else 0, views.dp(104))
             empty.visibility = visibleIf(adapter.items.isEmpty())
             empty.text = when {
                 contacts.isEmpty() && loaded -> "Rehberde kişi yok."
@@ -906,7 +1128,28 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
 
     private fun contactExpandKey(person: Person): String = "${numberKey(person.number)}|${person.name}"
 
-    private fun bindContact(row: PhoneViews.Row, person: Person, onToggle: () -> Unit) {
+    private fun bindContactDrawer(row: PhoneViews.Row, person: Person, key: String) {
+        views.bindDrawerAction(row.drawerActions[0], R.drawable.ic_pb_call, "Ara", R.color.status_good, "${person.name} ara") {
+            expandedContactKey = null
+            views.setDrawerExpanded(row, key, expanded = false, animate = false)
+            callNumber(person.number)
+        }
+        views.bindDrawerAction(row.drawerActions[1], R.drawable.ic_pb_message, "Mesaj", R.color.accent, "${person.name} kişisine mesaj yaz") {
+            expandedContactKey = null
+            views.setDrawerExpanded(row, key, expanded = false, animate = false)
+            openConversation(person.number)
+        }
+        views.bindDrawerAction(row.drawerActions[2], R.drawable.ic_pb_person, "Düzenle", R.color.text_primary, "${person.name} kişisini düzenle") {
+            expandedContactKey = null
+            views.setDrawerExpanded(row, key, expanded = false, animate = false)
+            showSaveContactDialog(person.number, person.name, person.rawContactId)
+        }
+        views.bindDrawerAction(row.drawerActions[3], R.drawable.ic_pb_copy, "Kopyala", R.color.text_secondary, "Numarayı kopyala") {
+            copyNumber(person.number)
+        }
+    }
+
+    private fun bindContact(row: PhoneViews.Row, person: Person, list: ListView) {
         val key = contactExpandKey(person)
         val canDial = dialable(person.number)
         val expanded = canDial && expandedContactKey == key
@@ -921,8 +1164,11 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
 
         if (canDial) {
             row.header.setOnClickListener {
-                expandedContactKey = if (expandedContactKey == key) null else key
-                onToggle()
+                val prevKey = expandedContactKey
+                expandedContactKey = if (prevKey == key) null else key
+                toggleRowDrawer(list, row, key, prevKey) { targetRow ->
+                    bindContactDrawer(targetRow, person, key)
+                }
             }
             row.header.isClickable = true
             row.action.visibility = View.VISIBLE
@@ -937,28 +1183,9 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         }
 
         if (expanded) {
-            row.drawer.visibility = View.VISIBLE
-            views.bindDrawerAction(row.drawerActions[0], R.drawable.ic_pb_call, "Ara", R.color.pb_call_green, "${person.name} ara") {
-                expandedContactKey = null
-                onToggle()
-                callNumber(person.number)
-            }
-            views.bindDrawerAction(row.drawerActions[1], R.drawable.ic_pb_message, "Mesaj", R.color.accent, "${person.name} kişisine mesaj yaz") {
-                expandedContactKey = null
-                onToggle()
-                openConversation(person.number)
-            }
-            views.bindDrawerAction(row.drawerActions[2], R.drawable.ic_pb_person, "Düzenle", R.color.text_primary, "${person.name} kişisini düzenle") {
-                expandedContactKey = null
-                onToggle()
-                showSaveContactDialog(person.number, person.name, person.rawContactId)
-            }
-            views.bindDrawerAction(row.drawerActions[3], R.drawable.ic_pb_copy, "Kopyala", R.color.text_secondary, "Numarayı kopyala") {
-                copyNumber(person.number)
-            }
-        } else {
-            row.drawer.visibility = View.GONE
+            bindContactDrawer(row, person, key)
         }
+        views.setDrawerExpanded(row, key, expanded, animate = false)
     }
 
     // Keypad
@@ -974,6 +1201,7 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         val number = EditText(this).apply {
             background = null
             textSize = 40f
+            fontFeatureSettings = "tnum"
             includeFontPadding = false
             gravity = Gravity.CENTER
             setSingleLine(true)
@@ -1015,7 +1243,7 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
             includeFontPadding = false
             gravity = Gravity.CENTER
             setTextColor(views.color(R.color.accent))
-            minHeight = views.dp(40)
+            minHeight = views.dp(48)
             background = views.selectable()
         }
         val saveChip = TextView(this).apply {
@@ -1024,18 +1252,19 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
             typeface = views.mediumTypeface()
             includeFontPadding = false
             gravity = Gravity.CENTER
+            minHeight = views.dp(48)
             setTextColor(views.color(R.color.accent))
             setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_pb_person_add, 0, 0, 0)
             compoundDrawablePadding = views.dp(6)
             androidx.core.widget.TextViewCompat.setCompoundDrawableTintList(
                 this, ColorStateList.valueOf(views.color(R.color.accent))
             )
-            setPadding(views.dp(12), views.dp(8), views.dp(12), views.dp(8))
-            background = GradientDrawable().apply {
-                cornerRadius = views.dp(20).toFloat()
-                setColor(views.color(R.color.pb_surface_variant))
-                setStroke(views.dp(1), views.color(R.color.pb_divider))
-            }
+            setPadding(views.dp(14), views.dp(8), views.dp(14), views.dp(8))
+            background = views.roundedRipple(
+                radiusDp = 24,
+                fillColorRes = R.color.pb_surface_variant,
+                strokeColorRes = R.color.pb_divider,
+            )
             visibility = View.GONE
             contentDescription = "Numarayı kişilere kaydet"
         }
@@ -1201,6 +1430,7 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         key.addView(TextView(this).apply {
             text = digit
             textSize = 30f
+            fontFeatureSettings = "tnum"
             includeFontPadding = false
             gravity = Gravity.CENTER
             setTextColor(views.color(R.color.text_primary))
@@ -1313,7 +1543,7 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         row.trailing.visibility = View.VISIBLE
         row.trailing.text = timeLabel(thread.latest.time)
         row.action.visibility = View.GONE
-        row.drawer.visibility = View.GONE
+        views.resetDrawer(row)
         row.header.setOnClickListener { openConversation(thread.address) }
         row.header.isClickable = true
         row.header.contentDescription = "$name, ${row.subtitle.text}, ${row.trailing.text}"
@@ -1626,10 +1856,12 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         container.addView(TextView(this).apply {
             text = formatted
             textSize = 14f
+            fontFeatureSettings = "tnum"
             gravity = Gravity.CENTER
             setTextColor(views.color(R.color.text_secondary))
             background = views.selectable()
-            setPadding(views.dp(8), views.dp(4), views.dp(8), views.dp(4))
+            minHeight = views.dp(48)
+            setPadding(views.dp(12), views.dp(12), views.dp(12), views.dp(12))
             contentDescription = "$formatted kopyalamak için dokun"
             setOnClickListener { copyNumber(number) }
         }, LinearLayout.LayoutParams(-2, -2).apply {
@@ -1661,8 +1893,9 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
             text = "Ara"
             isAllCaps = false
             setIconResource(R.drawable.ic_pb_call)
-            iconTint = ColorStateList.valueOf(Color.WHITE)
-            setTextColor(Color.WHITE)
+            val onCallGreen = views.color(R.color.call_btn_active_fg)
+            iconTint = ColorStateList.valueOf(onCallGreen)
+            setTextColor(onCallGreen)
             backgroundTintList = ColorStateList.valueOf(views.color(R.color.pb_call_green))
             cornerRadius = views.dp(24)
             minHeight = views.dp(48)
@@ -1722,12 +1955,13 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
         // Optional external Contacts app shortcut
         container.addView(TextView(this).apply {
             text = "Rehberde aç"
-            textSize = 13f
+            textSize = 14f
             typeface = views.mediumTypeface()
             gravity = Gravity.CENTER
+            minHeight = views.dp(48)
             setTextColor(views.color(R.color.accent))
             background = views.selectable()
-            setPadding(views.dp(12), views.dp(10), views.dp(12), views.dp(10))
+            setPadding(views.dp(16), views.dp(12), views.dp(16), views.dp(12))
             setOnClickListener {
                 dialog.dismiss()
                 openInSystemContacts(number, currentPerson?.name)
@@ -1752,7 +1986,7 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
             }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = views.dp(8) })
 
             val dateFmt = SimpleDateFormat("d MMM HH:mm", turkish)
-            for (call in history.take(25)) {
+            for (call in history) {
                 val callKind = kind(call.type)
                 val rowLine = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -1782,11 +2016,13 @@ class PhoneActivity : AppCompatActivity(), CallManager.CallListener {
                 rowLine.addView(TextView(this).apply {
                     text = details.joinToString(" · ")
                     textSize = 14f
+                    fontFeatureSettings = "tnum"
                     setTextColor(views.color(if (callKind == Kind.MISSED) R.color.status_bad else R.color.text_primary))
                 }, LinearLayout.LayoutParams(0, -2, 1f))
                 rowLine.addView(TextView(this).apply {
                     text = dateFmt.format(Date(call.time))
                     textSize = 12f
+                    fontFeatureSettings = "tnum"
                     setTextColor(views.color(R.color.text_secondary))
                 }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = views.dp(8) })
                 container.addView(rowLine, LinearLayout.LayoutParams(-1, -2))
