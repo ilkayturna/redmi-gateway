@@ -39,7 +39,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // (calls use the PushKit token). Registering needs no permission; showing needs it.
         application.registerForRemoteNotifications()
         // Also relaunched by iOS for the call wake beacon, even after the app was swiped away.
-        CallWakeMonitor.shared.refresh()
+        // Defer outside didFinishLaunchingWithOptions so locationd XPC never blocks scene-create (0x8BADF00D).
+        DispatchQueue.main.async { CallWakeMonitor.shared.refresh() }
         return true
     }
 

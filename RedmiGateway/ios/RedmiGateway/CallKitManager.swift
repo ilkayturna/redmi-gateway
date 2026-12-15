@@ -98,7 +98,9 @@ final class CallKitManager: NSObject, CXProviderDelegate {
         provider = CXProvider(configuration: config)
         super.init()
         provider.setDelegate(self, queue: DispatchQueue.main)
-        AudioEngine.shared.prepareSession()
+        // Call entry points already call AudioEngine.shared.prepareSession() before a call starts;
+        // running AVAudioSession XPC synchronously in init() risked 0x8BADF00D background watchdog
+        // deadlocks during scene-update (MetricKit 2026-12-06).
         AudioEngine.shared.onLog = { message in
             Task { @MainActor in GatewayConnection.shared.log(message) }
         }
