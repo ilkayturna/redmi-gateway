@@ -122,7 +122,7 @@ jobs:
     # Not on the schedule: the scheduled release builds the known-good tag, which may predate the
     # test files below, and a refresh should not spend macOS minutes testing main.
     if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.promote_build == '')
-    runs-on: macos-latest
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
       - name: Xcode version
@@ -226,7 +226,7 @@ jobs:
       !cancelled() && (
       (github.event_name == 'workflow_dispatch' && inputs.release == true && needs.compile.result == 'success') ||
       (github.event_name == 'schedule' && github.repository == 'ilkayturna/redmi-gateway' && needs.refresh_guard.outputs.needed == 'true'))
-    runs-on: macos-latest
+    runs-on: xcode-27
     permissions:
       contents: read
     steps:
