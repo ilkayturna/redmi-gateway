@@ -64,6 +64,7 @@ class GatewayWebSocketServer(
         const val PROTOCOL = 2
         const val MIN_PROTOCOL = 1
         internal const val ACTIVE_CONNECTION_LOST_TIMEOUT_SEC = 60
+        internal const val UNAUTH_HANDSHAKE_TIMEOUT_MS = 5_000L
         private const val MAX_FAILURES = 5
         private const val LOCKOUT_MS = 60_000L
         /**
@@ -183,6 +184,12 @@ class GatewayWebSocketServer(
             .put("appVersion", BuildConfig.VERSION_NAME)
             .put("appBuild", BuildConfig.VERSION_CODE)
         sendPlain(conn, hello)
+        handler.postDelayed({
+            val p = peers[conn]
+            if (p != null && !p.authenticated && conn.isOpen) {
+                conn.close(1008, "auth_timeout")
+            }
+        }, UNAUTH_HANDSHAKE_TIMEOUT_MS)
     }
 
     override fun onClose(conn: WebSocket, code: Int, reason: String?, remote: Boolean) {
@@ -417,6 +424,19 @@ class GatewayWebSocketServer(
                 "protocol=${peer.protocol}"
         )
         serverListener?.onClientCountChanged(authenticatedCount())
+        val ip = remoteIp(peer)
+        val now = SystemClock.elapsedRealtime()
+        peers.values.toList().forEach { other ->
+            if (shouldCloseUnauthenticatedPeer(
+                    authenticated = other.authenticated,
+                    isSameSocket = other.conn === peer.conn,
+                    sameIp = ip.isNotEmpty() && ip != "unknown" && remoteIp(other) == ip,
+                    ageMs = now - other.connectedAt,
+                ) && other.conn.isOpen
+            ) {
+                other.conn.close(1000, "superseded")
+            }
+        }
         val state = CallManager.currentCallState
         if (peer.protocol >= 2) send(peer, callsMessage())
         if (state != "idle") send(peer, callEvent(CallManager.currentCallId ?: "", state, CallManager.currentPhoneNumber))
@@ -1159,6 +1179,14 @@ class GatewayWebSocketServer(
  */
 internal fun desiredConnectionLostTimeoutSec(peerCount: Int): Int =
     if (peerCount > 0) GatewayWebSocketServer.ACTIVE_CONNECTION_LOST_TIMEOUT_SEC else 0
+
+internal fun shouldCloseUnauthenticatedPeer(
+    authenticated: Boolean,
+    isSameSocket: Boolean,
+    sameIp: Boolean,
+    ageMs: Long,
+    timeoutMs: Long = GatewayWebSocketServer.UNAUTH_HANDSHAKE_TIMEOUT_MS,
+): Boolean = !authenticated && !isSameSocket && (sameIp || ageMs >= timeoutMs)
 
 internal fun classifyClose(
     authenticated: Boolean,

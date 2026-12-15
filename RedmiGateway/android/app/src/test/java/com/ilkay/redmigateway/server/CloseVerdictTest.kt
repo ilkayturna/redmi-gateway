@@ -1,6 +1,8 @@
 package com.ilkay.redmigateway.server
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -100,6 +102,58 @@ class CloseVerdictTest {
             "all five readings should come out of the matrix",
             setOf("auth_never_completed", "remote_clean", "dropped_while_active", "idle_then_closed", "closed_quiet"),
             seen
+        )
+    }
+
+    @Test
+    fun unauthenticatedSameIpPeerIsSupersededImmediately() {
+        assertTrue(
+            shouldCloseUnauthenticatedPeer(
+                authenticated = false,
+                isSameSocket = false,
+                sameIp = true,
+                ageMs = 15L,
+            )
+        )
+    }
+
+    @Test
+    fun unauthenticatedPeerFromDifferentIpClosesAfterTimeoutOnly() {
+        assertFalse(
+            shouldCloseUnauthenticatedPeer(
+                authenticated = false,
+                isSameSocket = false,
+                sameIp = false,
+                ageMs = 4_999L,
+            )
+        )
+        assertTrue(
+            shouldCloseUnauthenticatedPeer(
+                authenticated = false,
+                isSameSocket = false,
+                sameIp = false,
+                ageMs = 5_000L,
+            )
+        )
+    }
+
+    @Test
+    fun authenticatedPeerOrSameSocketIsNeverClosedAsOrphan() {
+        assertFalse(
+            shouldCloseUnauthenticatedPeer(
+                authenticated = true,
+                isSameSocket = false,
+                sameIp = true,
+                ageMs = 60_000L,
+            )
+        )
+        assertFalse(
+            shouldCloseUnauthenticatedPeer(
+                authenticated = false,
+                isSameSocket = true,
+                sameIp = true,
+                ageMs = 60_000L,
+            )
         )
     }
 }

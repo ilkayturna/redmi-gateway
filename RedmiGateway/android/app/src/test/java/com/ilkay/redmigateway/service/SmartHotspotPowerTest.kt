@@ -22,18 +22,18 @@ class SmartHotspotPowerTest {
     }
 
     @Test
-    fun scanIntervalBacksOffProgressively60To120To180() {
+    fun scanIntervalBacksOffProgressively60To120To300() {
         assertEquals(60_000L, scanIntervalMs(clientConnected = false, consecutiveMisses = 0))
         assertEquals(120_000L, scanIntervalMs(clientConnected = false, consecutiveMisses = 1))
-        assertEquals(180_000L, scanIntervalMs(clientConnected = false, consecutiveMisses = 2))
-        assertEquals(180_000L, scanIntervalMs(clientConnected = false, consecutiveMisses = 10))
+        assertEquals(300_000L, scanIntervalMs(clientConnected = false, consecutiveMisses = 2))
+        assertEquals(300_000L, scanIntervalMs(clientConnected = false, consecutiveMisses = 10))
     }
 
     @Test
     fun scanIntervalPreservesSlowerInitialClientCadenceAndBacksOff() {
         assertEquals(90_000L, scanIntervalMs(clientConnected = true, consecutiveMisses = 0))
         assertEquals(120_000L, scanIntervalMs(clientConnected = true, consecutiveMisses = 1))
-        assertEquals(180_000L, scanIntervalMs(clientConnected = true, consecutiveMisses = 2))
+        assertEquals(300_000L, scanIntervalMs(clientConnected = true, consecutiveMisses = 2))
     }
 
     @Test

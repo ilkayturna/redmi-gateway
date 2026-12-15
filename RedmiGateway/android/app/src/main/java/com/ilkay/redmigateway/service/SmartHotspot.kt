@@ -51,7 +51,7 @@ object SmartHotspot {
     private const val TRY_MS = 30_000L
     internal const val SCAN_STEP_1_MS = 60_000L
     internal const val SCAN_STEP_2_MS = 120_000L
-    internal const val SCAN_STEP_3_MS = 180_000L
+    internal const val SCAN_STEP_3_MS = 300_000L
     /** The iPhone is on the hotspot: the same search continues, just on a slower initial cadence. */
     internal const val CLIENT_SCAN_STEP_1_MS = 90_000L
     private const val SCAN_MAX_AGE_MS = 90_000L
@@ -350,9 +350,9 @@ object SmartHotspot {
      * looking for: when the hotspot went off and when it came back on.
      */
     private fun recordDecision(action: HotspotAction, message: String) {
-        Log.i(TAG, message)
         if (action == lastRecordedAction) return
         lastRecordedAction = action
+        Log.i(TAG, message)
         com.ilkay.redmigateway.journal.DiagnosticsLog.record(TAG, message)
     }
 
@@ -441,8 +441,8 @@ object SmartHotspot {
             }
         }
 
-        // Progressive scan backoff while stationary away from known SSIDs (60s -> 120s -> 180s,
-        // or 90s -> 120s -> 180s with iPhone connected), resetting when the surrounding APs change.
+        // Progressive scan backoff while stationary away from known SSIDs (60s -> 120s -> 300s,
+        // or 90s -> 120s -> 300s with iPhone connected), resetting when the surrounding APs change.
         val scanEvery = scanIntervalMs(clientConnected, consecutiveScanMisses)
         if (lastScanAt == 0L || now - lastScanAt >= scanEvery) {
             if (lastScanAt > 0L && recent.isEmpty()) {
@@ -508,7 +508,7 @@ internal fun shouldRunHotspotTicker(
 
 /**
  * Progressive Wi-Fi scan cadence while outside on hotspot with no known SSID in range:
- * 60s -> 120s -> 180s (or 90s -> 120s -> 180s when the iPhone is connected to the hotspot).
+ * 60s -> 120s -> 300s (or 90s -> 120s -> 300s when the iPhone is connected to the hotspot).
  */
 internal fun scanIntervalMs(clientConnected: Boolean, consecutiveMisses: Int): Long = when {
     consecutiveMisses <= 0 -> if (clientConnected) SmartHotspot.CLIENT_SCAN_STEP_1_MS else SmartHotspot.SCAN_STEP_1_MS

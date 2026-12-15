@@ -73,7 +73,7 @@ class NsdDiscoveryManager(private val context: Context) {
             isRegistered = true
             isRegistering = false
             currentRegisteredName = serviceInfo.serviceName
-            Log.i(TAG, "NSD service registered successfully as '${serviceInfo.serviceName}' on port ${serviceInfo.port}")
+            Log.i(TAG, "NSD service registered successfully as '${serviceInfo.serviceName}' on port $activePort")
             releaseMulticastLock()
         }
 
