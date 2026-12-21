@@ -101,7 +101,19 @@ Write-Host '=== 2) ANDROID BIRIM TESTLERI ===' -ForegroundColor Cyan
 $androidKok = Join-Path $Repo 'RedmiGateway\android'
 $gradlew = Join-Path $androidKok 'gradlew.bat'
 if (Test-Path $gradlew) {
-    $env:JAVA_HOME = 'C:\Users\ilkay.turna\AppData\Local\NucumBuildTools\jdk\jdk-17.0.19+10'
+    if (-not $env:JAVA_HOME -or -not (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe'))) {
+        $jdkCandidates = @(
+            'C:\Users\ilkay.turna\AndroidBuild\jdk\jdk-17.0.20.1+1',
+            'C:\Users\ilkay.turna\AppData\Local\NucumBuildTools\jdk\jdk-17.0.19+10'
+        )
+        foreach ($jdk in $jdkCandidates) {
+            if (Test-Path (Join-Path $jdk 'bin\java.exe')) { $env:JAVA_HOME = $jdk; break }
+        }
+        if (-not $env:JAVA_HOME -or -not (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe'))) {
+            $foundJava = Get-ChildItem -Path 'C:\Users\ilkay.turna\AndroidBuild\jdk' -Filter 'java.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($foundJava) { $env:JAVA_HOME = Split-Path (Split-Path $foundJava.FullName -Parent) -Parent }
+        }
+    }
     Push-Location $androidKok
     $testCikti = (& $gradlew testDebugUnitTest --no-daemon 2>&1) | Out-String
     # Gradle'in ciktisindaki "BUILD SUCCESSFUL" bu konsol kod sayfasinda bozuluyor (BU?LD);
@@ -134,7 +146,19 @@ if (Test-Path $gradlew) {
 Write-Host ''
 Write-Host '=== 3) ANDROID DERLEME ===' -ForegroundColor Cyan
 if (Test-Path $gradlew) {
-    $env:JAVA_HOME = 'C:\Users\ilkay.turna\AppData\Local\NucumBuildTools\jdk\jdk-17.0.19+10'
+    if (-not $env:JAVA_HOME -or -not (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe'))) {
+        $jdkCandidates = @(
+            'C:\Users\ilkay.turna\AndroidBuild\jdk\jdk-17.0.20.1+1',
+            'C:\Users\ilkay.turna\AppData\Local\NucumBuildTools\jdk\jdk-17.0.19+10'
+        )
+        foreach ($jdk in $jdkCandidates) {
+            if (Test-Path (Join-Path $jdk 'bin\java.exe')) { $env:JAVA_HOME = $jdk; break }
+        }
+        if (-not $env:JAVA_HOME -or -not (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe'))) {
+            $foundJava = Get-ChildItem -Path 'C:\Users\ilkay.turna\AndroidBuild\jdk' -Filter 'java.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($foundJava) { $env:JAVA_HOME = Split-Path (Split-Path $foundJava.FullName -Parent) -Parent }
+        }
+    }
     Push-Location $androidKok
     $derlemeCikti = (& $gradlew assembleDebug --no-daemon 2>&1) | Out-String
     Pop-Location

@@ -850,6 +850,15 @@ object CallManager {
         }
     }
 
+    @Synchronized
+    fun runIfNoActiveCall(isExternalCallActive: () -> Boolean = { false }, block: () -> Boolean): Boolean {
+        if (calls.isNotEmpty() || currentCallState !in setOf("idle", "disconnected") || isExternalCallActive()) {
+            return false
+        }
+        return block()
+    }
+
+    @Synchronized
     fun answer(expectedCallId: String? = null, holdCurrent: Boolean = false): Boolean {
         if (expectedCallId != null && expectedCallId == waitingCallId && waitingCall != null && holdCurrent) {
             return answerWaitingHoldingCurrent()
@@ -942,6 +951,7 @@ object CallManager {
         mainHandler.removeCallbacks(answerConfirmTimeout)
     }
 
+    @Synchronized
     fun reject(expectedCallId: String? = null): Boolean {
         if (expectedCallId != null && expectedCallId == waitingCallId) return rejectWaiting()
         val call = if (expectedCallId != null) {
@@ -974,6 +984,7 @@ object CallManager {
         }
     }
 
+    @Synchronized
     fun rejectWaiting(): Boolean {
         val call = waitingCall ?: return false
         log("Rejecting the waiting call")
@@ -991,6 +1002,7 @@ object CallManager {
         }
     }
 
+    @Synchronized
     fun hangup(expectedCallId: String? = null): Boolean {
         if (expectedCallId != null && expectedCallId == waitingCallId) return rejectWaiting()
         val call = if (expectedCallId != null && expectedCallId != currentCallId && !expectedCallId.startsWith("outgoing_")) {
@@ -1122,9 +1134,11 @@ object CallManager {
             ?: if (callId == currentCallId) activeCall else if (callId == waitingCallId) waitingCall else null
     }
 
+    @Synchronized
     fun swap(): Boolean {
-        val active = calls.firstOrNull { it.state == Call.STATE_ACTIVE } ?: activeCall?.takeIf { it.state == Call.STATE_ACTIVE }
-        val holding = calls.firstOrNull { it.state == Call.STATE_HOLDING }
+        val active = calls.firstOrNull { isTopLevelMergeParticipant(it) && it.state == Call.STATE_ACTIVE }
+            ?: activeCall?.takeIf { isTopLevelMergeParticipant(it) && it.state == Call.STATE_ACTIVE }
+        val holding = calls.firstOrNull { isTopLevelMergeParticipant(it) && it.state == Call.STATE_HOLDING }
         if (active != null && holding != null) {
             log("Swapping calls: holding active=${callIds[active]}, unholding holding=${callIds[holding]}")
             runCatching { active.hold() }

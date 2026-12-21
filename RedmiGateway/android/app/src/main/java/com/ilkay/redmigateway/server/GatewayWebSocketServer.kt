@@ -119,6 +119,7 @@ class GatewayWebSocketServer(
         // build, and "the new one is installed" stays a guess made from the TestFlight screen.
         @Volatile var appVersion = ""
         @Volatile var appBuild = ""
+        @Volatile var authTimeoutRunnable: Runnable? = null
         // Guarded by the peer's monitor, the same lock [send] seals under.
         val health = HealthDelivery()
         val contactSync = ContactSyncBuffer()
@@ -184,16 +185,25 @@ class GatewayWebSocketServer(
             .put("appVersion", BuildConfig.VERSION_NAME)
             .put("appBuild", BuildConfig.VERSION_CODE)
         sendPlain(conn, hello)
-        handler.postDelayed({
+        val timeoutRunnable = Runnable {
             val p = peers[conn]
             if (p != null && !p.authenticated && conn.isOpen) {
                 conn.close(1008, "auth_timeout")
             }
-        }, UNAUTH_HANDSHAKE_TIMEOUT_MS)
+        }
+        peer.authTimeoutRunnable = timeoutRunnable
+        handler.postDelayed(timeoutRunnable, UNAUTH_HANDSHAKE_TIMEOUT_MS)
+    }
+
+    private fun cancelAuthTimeout(peer: Peer?) {
+        val runnable = peer?.authTimeoutRunnable ?: return
+        peer.authTimeoutRunnable = null
+        handler.removeCallbacks(runnable)
     }
 
     override fun onClose(conn: WebSocket, code: Int, reason: String?, remote: Boolean) {
         val peer = peers.remove(conn)
+        cancelAuthTimeout(peer)
         peer?.contactSync?.clear()
         if (peer != null) {
             inFlightContactUpserts.entries.removeIf { it.value.peer === peer }
@@ -221,6 +231,7 @@ class GatewayWebSocketServer(
                 "iPhone-link",
                 "closed code=$code remote=$remote verdict=$verdict sessionMs=$sessionMs " +
                     "sinceLastMessageMs=$sinceLastMessageMs authenticated=${peer.authenticated} " +
+                    "reason=${reason?.take(60) ?: "none"} " +
                     "app=${peer.appVersion.ifBlank { "?" }}/${peer.appBuild.ifBlank { "?" }}"
             )
         } else {
@@ -385,6 +396,7 @@ class GatewayWebSocketServer(
                 .put("gatewayProof", BridgeCrypto.b64(BridgeCrypto.hmac(paired.key, "gw".toByteArray(), clientNonce, peer.serverNonce))))
             // Every later frame in both directions is sealed.
             peer.channel = SecureChannel(BridgeCrypto.derive(sessionKey, "ws"), isGateway = true)
+            peer.authenticatedAt = SystemClock.elapsedRealtime()
             peer.authenticated = true
             peer.appVersion = json.optString("appVersion")
             peer.appBuild = json.optString("appBuild")
@@ -400,6 +412,7 @@ class GatewayWebSocketServer(
         if (json.optString("token").equals(PairingStore.pairingCode(), ignoreCase = true)) {
             failures.remove(remoteIp(peer))
             peer.protocol = 1
+            peer.authenticatedAt = SystemClock.elapsedRealtime()
             peer.authenticated = true
             peer.appVersion = json.optString("appVersion")
             peer.appBuild = json.optString("appBuild")
@@ -412,7 +425,8 @@ class GatewayWebSocketServer(
     }
 
     private fun onAuthenticated(peer: Peer) {
-        peer.authenticatedAt = SystemClock.elapsedRealtime()
+        cancelAuthTimeout(peer)
+        if (peer.authenticatedAt == 0L) peer.authenticatedAt = SystemClock.elapsedRealtime()
         // The prefix is kept exactly so existing log greps keep matching; the build is appended
         // inside the parenthesis because "which iPhone is connected" has to be answerable from the
         // device, not from the TestFlight screen.
@@ -1132,6 +1146,7 @@ class GatewayWebSocketServer(
         SmsJournal.get(context).removeListener(this)
         HealthBus.removeListener(healthListener)
         handler.removeCallbacks(repeatAudioState)
+        peers.values.forEach { cancelAuthTimeout(it) }
         if (SmsReceiver.webSocketServer === this) SmsReceiver.webSocketServer = null
     }
 

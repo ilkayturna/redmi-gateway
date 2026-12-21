@@ -760,7 +760,6 @@ final class CallKitManager: NSObject, CXProviderDelegate {
         if let number, !number.isEmpty { numbers[uuid] = number }
         incoming.insert(uuid)
         GatewayConnection.shared.updateCallCadence()
-        AudioEngine.shared.prepareSession()
         provider.reportNewIncomingCall(with: uuid, update: callUpdate(number: number)) { error in
             Task { @MainActor in
                 let manager = CallKitManager.shared
@@ -773,6 +772,7 @@ final class CallKitManager: NSObject, CXProviderDelegate {
                     // Unreadable push or a call that already ended: close it again.
                     manager.end(uuid, reason: .failed)
                 } else {
+                    AudioEngine.shared.prepareSession()
                     GatewayConnection.shared.sendRingingAck(callId: rawId)
                     manager.startRingWatchdog(uuid: uuid)
                 }

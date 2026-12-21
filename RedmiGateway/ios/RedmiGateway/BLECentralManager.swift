@@ -138,6 +138,7 @@ final class BLECentralManager: NSObject, ObservableObject {
     private var stateFrames = BLEFrameAssembler()
     /// Stops active BLE scanning after a bounded window when a known peripheral already has a pending connect.
     private var scanTimeoutTask: Task<Void, Never>?
+    private var refreshCallStateTask: Task<Void, Never>?
     private var pairingHealth = BLEPairingHealthTracker()
     private var pairingBackoffTask: Task<Void, Never>?
     private var pairingBackoffUntil: Date?
@@ -188,8 +189,11 @@ final class BLECentralManager: NSObject, ObservableObject {
         // already up, and once more shortly after for a state the Redmi publishes while the app is
         // still coming back; the throttle collapses repeated starts into single reads.
         refreshCallState(reason: "wake or reconnect")
-        Task { @MainActor [weak self] in
+        refreshCallStateTask?.cancel()
+        refreshCallStateTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.refreshCallStateTask = nil
             self?.refreshCallState(reason: "after wake")
         }
     }
@@ -448,7 +452,8 @@ extension BLECentralManager: CBCentralManagerDelegate {
             self.stateFrames.reset()
             GatewayConnection.shared.log("Bluetooth disconnected: \((error as NSError?)?.code ?? 0)")
             // A pending connection completes whenever the Redmi is back in range, even suspended.
-            if self.gatewayId != nil { central.connect(peripheral, options: nil) } else { self.peripheral = nil }
+            // self.start() handles reconnecting when peripheral is retained.
+            if self.gatewayId == nil { self.peripheral = nil }
             self.start()
         }
     }

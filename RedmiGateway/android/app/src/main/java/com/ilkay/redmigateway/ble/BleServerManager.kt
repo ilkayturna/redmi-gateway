@@ -189,6 +189,7 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
     @Volatile private var chunkedNotifications = 0
     /** Bytes per notification the iPhone reported through its control channel, 0 until it does. */
     @Volatile private var reportedNotificationRoom = 0
+    private val notifyLock = Any()
     /** Until when a manual "take the audio" press keeps the wake beacon lit. */
     @Volatile private var transferWakeUntil = 0L
     /** When the wake beacon last started, and how long the iPhone then took to connect. */
@@ -337,6 +338,7 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
                 val heldMs = connectedAt.remove(device.address)?.let { android.os.SystemClock.elapsedRealtime() - it }
                 mtuByDevice.remove(device.address)
                 connectedDevices.remove(device)
+                if (connectedDevices.isEmpty()) reportedNotificationRoom = 0
                 subscribedDevices.remove(device)
                 stoppedListening.remove(device)
                 preparedWrites.remove(device)
@@ -667,6 +669,7 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
         }
         gattServer = null
         connectedDevices.clear()
+        reportedNotificationRoom = 0
         subscribedDevices.clear()
         stoppedListening.clear()
         linkChanged()
@@ -1337,12 +1340,14 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
         value: ByteArray
     ): Boolean {
         if (!hasConnectPermission()) return false
-        characteristic.value = value
-        return try {
-            gattServer?.notifyCharacteristicChanged(device, characteristic, false) == true
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to notify characteristic to ${device.address}: ${e.message}")
-            false
+        return synchronized(notifyLock) {
+            characteristic.value = value
+            try {
+                gattServer?.notifyCharacteristicChanged(device, characteristic, false) == true
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to notify characteristic to ${device.address}: ${e.message}")
+                false
+            }
         }
     }
 

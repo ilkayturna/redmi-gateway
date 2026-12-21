@@ -37,7 +37,7 @@ object PairingStore {
     @Synchronized
     fun pairedClient(): PairedClient? {
         val id = prefs.getString(KEY_CLIENT_ID, null) ?: return null
-        val key = prefs.getString(KEY_SECRET, null)?.let(BridgeCrypto::unb64) ?: return null
+        val key = SecretPrefs.getSecret(prefs, KEY_SECRET)?.let(BridgeCrypto::unb64) ?: return null
         if (key.size != BridgeCrypto.KEY_BYTES) return null
         return PairedClient(
             id, prefs.getString(KEY_CLIENT_NAME, null) ?: "iPhone", key, prefs.getLong(KEY_PAIRED_AT, 0L)
@@ -49,10 +49,13 @@ object PairingStore {
 
     @Synchronized
     fun completePairing(clientId: String, clientName: String, key: ByteArray) {
-        prefs.edit()
-            .putString(KEY_CLIENT_ID, clientId)
-            .putString(KEY_CLIENT_NAME, clientName.take(64))
-            .putString(KEY_SECRET, BridgeCrypto.b64(key))
+        SecretPrefs.putSecret(
+            prefs.edit()
+                .putString(KEY_CLIENT_ID, clientId)
+                .putString(KEY_CLIENT_NAME, clientName.take(64)),
+            KEY_SECRET,
+            BridgeCrypto.b64(key),
+        )
             .putLong(KEY_PAIRED_AT, System.currentTimeMillis())
             .putString(KEY_CODE, newCode())
             .apply()

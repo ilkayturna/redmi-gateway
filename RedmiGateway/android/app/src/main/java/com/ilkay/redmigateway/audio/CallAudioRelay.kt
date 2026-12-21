@@ -144,12 +144,6 @@ object CallAudioRelay : CallManager.CallListener {
 
     private val lastValidPcm = ByteArray(FRAME_BYTES)
     private val plcBuf = ByteArray(FRAME_BYTES)
-    // Reused packet scratch, one owner thread each. Sealed layout: 10 byte header,
-    // 12 byte nonce, 640 byte payload, 16 byte tag.
-    private val rxHeader = ByteArray(SEALED_HEADER_BYTES)
-    private val rxSealedPcm = ByteArray(BridgeCrypto.NONCE_BYTES + FRAME_BYTES + BridgeCrypto.TAG_BYTES)
-    private val rxSealedPcmRedundant = ByteArray(BridgeCrypto.NONCE_BYTES + 2 * FRAME_BYTES + BridgeCrypto.TAG_BYTES)
-    private val rxSealedKeepalive = ByteArray(BridgeCrypto.NONCE_BYTES + BridgeCrypto.TAG_BYTES)
     private val txHeader = ByteArray(SEALED_HEADER_BYTES)
     private val txNonce = ByteArray(BridgeCrypto.NONCE_BYTES)
     // The iPhone asked for the downlink copy; only a local link may pay for it.
@@ -395,6 +389,12 @@ object CallAudioRelay : CallManager.CallListener {
      */
     fun arm(context: Context, clientAddress: InetAddress?, sessionMediaKey: ByteArray? = null,
             localAddress: InetAddress? = null, wantsDownlinkRedundancy: Boolean = false): Int {
+        val activeSession: Int
+        var prevSocket: DatagramSocket? = null
+        var prevThread: Thread? = null
+        var needOpen = false
+        var newSessionId = 0
+        var sessionChanged = false
         synchronized(this) {
             appContext = context.applicationContext
             expectedClientAddress = clientAddress
@@ -403,24 +403,51 @@ object CallAudioRelay : CallManager.CallListener {
             // gets the copy; a remote one must not pay double data for it.
             downlinkRedundancy = wantsDownlinkRedundancy && !remoteLink
             if (remoteLink) Log.i(TAG, "iPhone is on a remote link; wider audio limits")
-            if (session == 0 || !sameKey(mediaKey, sessionMediaKey)) {
-                if (session != 0) {
-                    // A different key means a new authenticated connection; start a fresh session.
-                    handler.post { releaseMediaAndKeepSession("iphone_reconnected") }
+            val currentSocket = socket
+            val socketDead = currentSocket == null || currentSocket.isClosed || boundAddress != localAddress
+            val keyChanged = session == 0 || !sameKey(mediaKey, sessionMediaKey)
+            if (keyChanged || socketDead) {
+                needOpen = true
+                prevSocket = currentSocket
+                prevThread = receiveThread
+                socket = null
+                receiveThread = null
+                boundAddress = null
+                if (keyChanged) {
+                    sessionChanged = true
+                    if (session != 0) {
+                        // A different key means a new authenticated connection; start a fresh session.
+                        handler.post { releaseMediaAndKeepSession("iphone_reconnected") }
+                    }
+                    while (newSessionId == 0) newSessionId = random.nextInt()
                 }
-                var id = 0
-                while (id == 0) id = random.nextInt()
-                session = id
-                mediaKey = sessionMediaKey
-                lastRxCounter = 0L
-                lastPcmCounter = 0L
-                txCounter.set(0L)
-                rejectedPackets.set(0)
-                peer = null
-                lastIPhonePcmAt = 0L
-                previousDownlinkValid = false
-                openSocket(localAddress)
             }
+            activeSession = if (sessionChanged) newSessionId else session
+        }
+        if (needOpen) {
+            prevSocket?.close()
+            prevThread?.join(300)
+            val datagram = openSocketUnlocked(localAddress)
+            val newThread = Thread({ receiveLoop(datagram) }, "CallAudio-Receive").apply {
+                priority = Thread.MAX_PRIORITY
+            }
+            synchronized(this) {
+                if (sessionChanged) {
+                    session = newSessionId
+                    mediaKey = sessionMediaKey
+                    lastRxCounter = 0L
+                    lastPcmCounter = 0L
+                    txCounter.set(0L)
+                    rejectedPackets.set(0)
+                    peer = null
+                    lastIPhonePcmAt = 0L
+                    previousDownlinkValid = false
+                }
+                boundAddress = if (datagram.localAddress?.isAnyLocalAddress == true) null else localAddress
+                socket = datagram
+                receiveThread = newThread
+            }
+            newThread.start()
         }
         handler.post {
             if (!listeningToCalls) {
@@ -444,7 +471,7 @@ object CallAudioRelay : CallManager.CallListener {
             scheduleMonitor()
         }
         CallManager.log("Call audio session armed")
-        return session
+        return activeSession
     }
 
     /** Ends the session and returns audio to the Redmi. Safe to call at any time. */
@@ -849,24 +876,16 @@ object CallAudioRelay : CallManager.CallListener {
         }
     }
 
-    private fun openSocket(localAddress: InetAddress?) {
-        val current = socket
-        if (current != null && !current.isClosed && boundAddress == localAddress) return
-        current?.close()
-        receiveThread?.join(300)
+    private fun openSocketUnlocked(localAddress: InetAddress?): DatagramSocket {
         val datagram = try {
             newAudioSocket(if (localAddress != null) InetSocketAddress(localAddress, PORT) else InetSocketAddress(PORT))
         } catch (error: Exception) {
             Log.w(TAG, "Could not bind audio to the control link address: ${error.javaClass.simpleName}")
             newAudioSocket(InetSocketAddress(PORT))
         }
-        boundAddress = if (datagram.localAddress?.isAnyLocalAddress == true) null else localAddress
-        Log.i(TAG, "Audio socket bound to ${if (boundAddress == null) "all addresses" else "the control link address"}")
-        socket = datagram
-        receiveThread = Thread({ receiveLoop(datagram) }, "CallAudio-Receive").apply {
-            priority = Thread.MAX_PRIORITY
-            start()
-        }
+        val boundAny = datagram.localAddress?.isAnyLocalAddress == true
+        Log.i(TAG, "Audio socket bound to ${if (boundAny) "all addresses" else "the control link address"}")
+        return datagram
     }
 
     private fun newAudioSocket(address: InetSocketAddress) = DatagramSocket(null).apply {
@@ -882,12 +901,13 @@ object CallAudioRelay : CallManager.CallListener {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         val buffer = ByteArray(2048)
         val packet = DatagramPacket(buffer, buffer.size)
-        // Scratch owned by this thread only: the packet path used to build five arrays per 20 ms
-        // frame, and a collection during a call lands as a late AudioTrack write.
-        val header = rxHeader
-        val sealedPcm = rxSealedPcm
-        val sealedPcmRedundant = rxSealedPcmRedundant
-        val sealedKeepalive = rxSealedKeepalive
+        // Local to this receiveLoop invocation so overlapping threads during a slow close cannot
+        // corrupt each other's decrypt buffers. Sealed layout: 10 byte header, 12 byte nonce,
+        // 640 byte payload, 16 byte tag.
+        val header = ByteArray(SEALED_HEADER_BYTES)
+        val sealedPcm = ByteArray(BridgeCrypto.NONCE_BYTES + FRAME_BYTES + BridgeCrypto.TAG_BYTES)
+        val sealedPcmRedundant = ByteArray(BridgeCrypto.NONCE_BYTES + 2 * FRAME_BYTES + BridgeCrypto.TAG_BYTES)
+        val sealedKeepalive = ByteArray(BridgeCrypto.NONCE_BYTES + BridgeCrypto.TAG_BYTES)
         while (!datagram.isClosed) {
             try {
                 packet.setLength(buffer.size)
@@ -1117,8 +1137,14 @@ object CallAudioRelay : CallManager.CallListener {
         // would report the last seconds of the previous one.
         downlinkLevel.takeLevel()
         uplinkLevel.takeLevel()
-        track.play()
-        record.startRecording()
+        try {
+            track.play()
+            record.startRecording()
+        } catch (error: Exception) {
+            Log.e(TAG, "Failed to start audio track/record: ${error.javaClass.simpleName}")
+            releaseMediaAndKeepSession("audio_start_failed")
+            return
+        }
         writerThread = Thread({ writeLoop(track) }, "CallAudio-Uplink").apply {
             priority = Thread.MAX_PRIORITY
             start()

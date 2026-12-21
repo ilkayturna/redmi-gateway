@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Base64
 import android.util.Log
 import com.ilkay.redmigateway.RedmiGatewayApp
+import com.ilkay.redmigateway.security.SecretPrefs
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -64,7 +65,7 @@ object ApnsSender {
     fun importKey(pem: String, keyId: String): Boolean {
         val id = keyId.trim()
         if (!id.matches(Regex("^[A-Z0-9]{10}$")) || parseKey(pem) == null) return false
-        prefs.edit().putString(KEY_PEM, pem).putString(KEY_ID, id).apply()
+        SecretPrefs.putSecret(prefs.edit(), KEY_PEM, pem).putString(KEY_ID, id).apply()
         cachedToken = null
         Log.i(TAG, "APNs key imported")
         com.ilkay.redmigateway.service.IPhoneReachability.changed()
@@ -251,7 +252,7 @@ object ApnsSender {
     private fun providerToken(): String? {
         val now = System.currentTimeMillis() / 1000
         cachedToken?.let { (token, issued) -> if (now - issued < 3000) return token }
-        val key = prefs.getString(KEY_PEM, null)?.let(::parseKey) ?: return null
+        val key = SecretPrefs.getSecret(prefs, KEY_PEM)?.let(::parseKey) ?: return null
         val kid = prefs.getString(KEY_ID, null) ?: return null
         val header = b64url(JSONObject().put("alg", "ES256").put("kid", kid).toString().toByteArray())
         val claims = b64url(JSONObject().put("iss", TEAM_ID).put("iat", now).toString().toByteArray())

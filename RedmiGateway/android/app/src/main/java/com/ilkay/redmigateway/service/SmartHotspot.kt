@@ -389,7 +389,6 @@ object SmartHotspot {
             .maxByOrNull { it.second }?.first
 
         if (candidate != null) {
-            resetScanBackoff()
             // The hotspot runs with the station down. Whether Android brings the station back after
             // the hotspot stops follows the stored Wi-Fi toggle, and a plain app cannot flip that on
             // Android 10+ (WifiServiceImpl requires NETWORK_SETTINGS). Measured on this device: with
@@ -405,6 +404,7 @@ object SmartHotspot {
                 setWaitingNetwork(candidate)
                 return
             }
+            resetScanBackoff()
             // A call that started while we were deciding keeps its link (data rule 3).
             if (isCallActiveNow()) {
                 Log.i(TAG, "Known Wi-Fi $candidate in range; keeping the hotspot for the running call")
@@ -431,9 +431,9 @@ object SmartHotspot {
         // A fresh scan without the network means the person has left it; the "turn Wi-Fi on" hint
         // in the notification would otherwise stay until some Wi-Fi is joined again.
         if (recent.isNotEmpty()) {
-            setWaitingNetwork(null)
             val latestTs = recent.maxOf { it.timestamp }
             if (latestTs > lastProcessedScanTimestamp) {
+                setWaitingNetwork(null)
                 lastProcessedScanTimestamp = latestTs
                 val currentBssids = recent.mapNotNull { it.BSSID?.takeIf(String::isNotBlank) }.toSet()
                 consecutiveScanMisses = nextScanMissCount(consecutiveScanMisses, lastScanBssids, currentBssids)
@@ -480,12 +480,14 @@ object SmartHotspot {
         return runCatching {
             val manager = context.getSystemService("tethering") ?: error("no tethering service")
             val method = manager.javaClass.getMethod("stopTethering", Int::class.javaPrimitiveType)
-            if (isCallActiveNow()) {
-                Log.i(TAG, "Aborted stopHotspot right before stopTethering: a call became active")
-                return false
+            val stopped = com.ilkay.redmigateway.telecom.CallManager.runIfNoActiveCall(
+                isExternalCallActive = { isCallActiveNow() }
+            ) {
+                method.invoke(manager, 0)
+                true
             }
-            method.invoke(manager, 0)
-            true
+            if (!stopped) Log.i(TAG, "Aborted stopHotspot atomically before stopTethering: a call became active")
+            stopped
         }.onFailure { Log.w(TAG, "Could not stop the hotspot: ${it.javaClass.simpleName}") }
             .getOrDefault(false)
     }

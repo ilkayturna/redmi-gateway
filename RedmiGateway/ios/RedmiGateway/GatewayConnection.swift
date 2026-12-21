@@ -667,7 +667,13 @@ public final class GatewayConnection: ObservableObject {
         updateTelemetryTimer()
         if changed {
             telemetryTick()
-            if !callActive { maybeSyncContacts(reason: "call ended") }
+            if !callActive {
+                if UIApplication.shared.applicationState == .active {
+                    maybeSyncContacts(reason: "call ended")
+                } else {
+                    enterBackground()
+                }
+            }
         }
     }
 
@@ -1117,6 +1123,7 @@ public final class GatewayConnection: ObservableObject {
                 CallKitManager.shared.reconcile(with: [], primaryId: event.callId ?? currentCall?.rawCallId, merging: false)
             }
             currentCall = nil
+            waitingCall = nil
             lastCallError = nil
             // The call a kept decline or hang-up was meant for is over.
             pendingCallCommand = nil
@@ -1610,7 +1617,13 @@ public final class GatewayConnection: ObservableObject {
         guard let task = webSocketTask, let channel,
               let json = try? JSONSerialization.data(withJSONObject: payload),
               let frame = channel.seal(json) else { return }
-        task.send(.string(frame)) { _ in }
+        task.send(.string(frame)) { [weak self, weak task] error in
+            guard let error, let task else { return }
+            Task { @MainActor [weak self] in
+                self?.log("WebSocket send failed: \((error as NSError).code)")
+                self?.handleDrop(task)
+            }
+        }
     }
 
     private func sendPlain(_ payload: [String: Any]) {
@@ -1747,7 +1760,7 @@ public final class GatewayConnection: ObservableObject {
                 Task { @MainActor in GatewayConnection.shared.catchUpExpired() }
             }
         }
-        closeAfterCatchUp = UIApplication.shared.applicationState == .background && currentCall == nil
+        closeAfterCatchUp = UIApplication.shared.applicationState == .background && !isCallActiveForLink
         if state == .authenticated {
             // During a call CallKit keeps the app running and the call probe checks this socket every
             // 2 s, so it is never one "kept from before suspension". Pongs are not frames, so a quiet
@@ -1786,7 +1799,7 @@ public final class GatewayConnection: ObservableObject {
         // usual delayed save is enough, and leaving the screen saves as well.
         if UIApplication.shared.applicationState != .active { history.flush() }
         guard catchUpTask != .invalid else { return }
-        if closeAfterCatchUp, UIApplication.shared.applicationState == .background, currentCall == nil {
+        if closeAfterCatchUp, UIApplication.shared.applicationState == .background, !isCallActiveForLink {
             if !smsTimeouts.isEmpty {
                 // An SMS sent in this wake (a reply from a notification) waits for its result.
                 // Closing now would leave it on "Gönderiliyor…" until the next link, and its
@@ -1814,7 +1827,7 @@ public final class GatewayConnection: ObservableObject {
     /// suspended app must not sit on a socket the Redmi takes as connected, or the Redmi would not
     /// fall back to an Apple push for the next message. The Redmi keeps the result for the next link.
     private func catchUpExpired() {
-        if closeAfterSmsResults, UIApplication.shared.applicationState == .background, currentCall == nil {
+        if closeAfterSmsResults, UIApplication.shared.applicationState == .background, !isCallActiveForLink {
             log("Background time ended before the SMS result(s); link closed, the next link brings them")
             closeSocket()
             if pairing != nil { link = .searching }
@@ -2357,7 +2370,8 @@ public final class GatewayConnection: ObservableObject {
     /// Mirrors the iPhone's contacts to the paired Redmi over the local encrypted link when the
     /// directory digest changed. Never runs over a remote/VPN link or during an active call.
     private func maybeSyncContacts(reason: String) {
-        guard state == .authenticated, !isRemoteLink, !isCallActiveForLink,
+        guard UIApplication.shared.applicationState == .active,
+              state == .authenticated, !isRemoteLink, !isCallActiveForLink,
               !contactsSyncUnsupported, let gatewayId = pairing?.gatewayId else { return }
         let contacts = PhoneContactDirectory.shared.contacts
         guard !contacts.isEmpty else { return }

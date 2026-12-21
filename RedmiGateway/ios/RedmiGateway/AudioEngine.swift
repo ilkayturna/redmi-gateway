@@ -47,6 +47,7 @@ final class AudioEngine {
 
     private let sampleRate: Double = 16_000
     private let frameSamples = 320
+    private lazy var playbackFormat: AVAudioFormat? = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)
     /// How many times a start is retried while the freshly activated session reports no input format.
     /// 20 x 150 ms = 3 s, inside the Redmi's 8 s wait, so a retry that works still lands in time.
     private let maxStartAttempts = 20
@@ -501,6 +502,8 @@ final class AudioEngine {
             engine.connect(player, to: engine.mainMixerNode, format: monoFormat)
 
             var pending: [Int16] = []
+            pending.reserveCapacity(frameSamples * 4)
+            var pendingOffset = 0
             var pendingMuteGeneration: UInt64?
             var consecutiveConverterErrors = 0
             var lastConverterErrorLogAt: TimeInterval = 0
@@ -543,18 +546,28 @@ final class AudioEngine {
                     return
                 }
                 consecutiveConverterErrors = 0
-                if pendingMuteGeneration != captureMute.generation { pending.removeAll() }
+                if pendingMuteGeneration != captureMute.generation {
+                    pending.removeAll(keepingCapacity: true)
+                    pendingOffset = 0
+                }
                 pendingMuteGeneration = captureMute.generation
                 for index in 0..<Int(converted.frameLength) {
                     pending.append(Int16(max(-1, min(1, channel[index])) * 32767))
                 }
                 var frames: [[Int16]] = []
-                while pending.count >= self.frameSamples {
-                    let frame = Array(pending.prefix(self.frameSamples))
-                    pending.removeFirst(self.frameSamples)
-                    frames.append(frame)
+                while pending.count - pendingOffset >= self.frameSamples {
+                    let end = pendingOffset + self.frameSamples
+                    frames.append(Array(pending[pendingOffset..<end]))
+                    pendingOffset = end
                 }
-                self.enqueueCapture(frames, capturedAt: capturedAt - Double(pending.count) / self.sampleRate,
+                if pendingOffset == pending.count {
+                    pending.removeAll(keepingCapacity: true)
+                    pendingOffset = 0
+                } else if pendingOffset >= self.frameSamples * 4 {
+                    pending.removeFirst(pendingOffset)
+                    pendingOffset = 0
+                }
+                self.enqueueCapture(frames, capturedAt: capturedAt - Double(pending.count - pendingOffset) / self.sampleRate,
                                     generation: generation, captureMute: captureMute)
             }
             tapInstalled = true
@@ -1103,19 +1116,20 @@ final class AudioEngine {
 
     private func schedulePlayback(_ pcm: Data) {
         let generation = playbackBuffer.generation
-        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
-                                         channels: 1, interleaved: false),
+        guard let format = playbackFormat,
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(pcm.count / 2)),
               let channel = buffer.floatChannelData?[0] else {
             playbackBuffer.completed(generation: generation)
             return
         }
-        let bytes = [UInt8](pcm)
-        let count = bytes.count / 2
+        let count = pcm.count / 2
         buffer.frameLength = AVAudioFrameCount(count)
-        for index in 0..<count {
-            let bits = UInt16(bytes[index * 2]) | (UInt16(bytes[index * 2 + 1]) << 8)
-            channel[index] = Float(Int16(bitPattern: bits)) / 32768
+        pcm.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for index in 0..<count {
+                let bits = UInt16(base[index * 2]) | (UInt16(base[index * 2 + 1]) << 8)
+                channel[index] = Float(Int16(bitPattern: bits)) / 32768
+            }
         }
         captureLock.lock()
         defer { captureLock.unlock() }
