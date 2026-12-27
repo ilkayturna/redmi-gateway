@@ -18,22 +18,71 @@ import com.ilkay.redmigateway.RedmiGatewayApp
  * The app is on the battery optimisation allowlist, so a timed partial wake lock is honoured in
  * Doze. Each use costs a few seconds of CPU per event, never an open-ended lock.
  */
-internal class ShortWake(private val tag: String) {
-    private val lock by lazy {
-        (RedmiGatewayApp.instance.getSystemService(Context.POWER_SERVICE) as PowerManager)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RedmiGateway:$tag")
-            .apply { setReferenceCounted(false) }
+internal class ShortWake internal constructor(
+    private val tag: String,
+    private val clock: () -> Long,
+    private val holder: WakeLockHolder,
+) {
+    internal interface WakeLockHolder {
+        fun acquire(ms: Long)
+        fun release()
     }
+
+    private class PlatformWakeLockHolder(private val tag: String) : WakeLockHolder {
+        private val lock by lazy {
+            (RedmiGatewayApp.instance.getSystemService(Context.POWER_SERVICE) as PowerManager)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RedmiGateway:$tag")
+                .apply { setReferenceCounted(false) }
+        }
+
+        override fun acquire(ms: Long) {
+            runCatching { lock.acquire(ms) }
+                .onFailure { Log.w("ShortWake", "$tag wake lock not taken: ${it.javaClass.simpleName}") }
+        }
+
+        override fun release() {
+            runCatching { if (lock.isHeld) lock.release() }
+                .onFailure { Log.w("ShortWake", "$tag wake lock release failed: ${it.javaClass.simpleName}") }
+        }
+    }
+
+    constructor(tag: String) : this(tag, { SystemClock.elapsedRealtime() }, PlatformWakeLockHolder(tag))
+
     private var awakeUntil = 0L
+    private var activeRequests = 0
+    @Volatile var isHeld: Boolean = false
+        private set
 
     @Synchronized
     fun stayAwakeFor(ms: Long) {
-        val now = SystemClock.elapsedRealtime()
+        if (ms <= 0L) return
+        val now = clock()
+        // A prior fire-and-forget caller that never called release() expires at awakeUntil.
+        if (awakeUntil > 0L && now >= awakeUntil) {
+            activeRequests = 0
+            isHeld = false
+            awakeUntil = 0L
+        }
+        activeRequests++
         // A non reference counted lock takes the newest timeout, so a short request must not cut a
         // longer one that is still running.
-        if (now + ms <= awakeUntil) return
+        if (now + ms <= awakeUntil && isHeld) return
         awakeUntil = now + ms
-        runCatching { lock.acquire(ms) }
-            .onFailure { Log.w("ShortWake", "$tag wake lock not taken: ${it.javaClass.simpleName}") }
+        isHeld = true
+        holder.acquire(ms)
+    }
+
+    /**
+     * Releases the wakelock early once work completes. Safe and idempotent: repeated calls or
+     * calls when not held are no-ops, and overlapping requests remain awake until the last ends.
+     */
+    @Synchronized
+    fun release() {
+        if (activeRequests > 0) activeRequests--
+        if (activeRequests > 0) return
+        awakeUntil = 0L
+        if (!isHeld) return
+        isHeld = false
+        holder.release()
     }
 }

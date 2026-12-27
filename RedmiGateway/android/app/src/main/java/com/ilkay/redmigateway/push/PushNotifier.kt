@@ -130,20 +130,27 @@ object PushNotifier : CallManager.CallListener, CallJournal.Listener, SmsJournal
         // The 8 s wait counts uptime; asleep in a pocket it could become minutes (ShortWake).
         wake.stayAwakeFor(FALLBACK_DELAY_MS + 2_000L)
         handler.postDelayed({
-            if (deliveredSmsSeq >= entry.seq) return@postDelayed
-            if (!ApnsSender.alertsReady) {
-                Log.i(TAG, "SMS ${entry.id} not pushed: no APNs key or iPhone alert token")
-                return@postDelayed
-            }
-            val sender = contactName(entry.address) ?: entry.address.ifBlank { "Bilinmeyen" }
-            val text = smsPushBody(smsContentInPush, entry.body)
-            val route = JSONObject().put("address", entry.address).put("gid", entry.id)
-            ApnsSender.sendAlert(
-                sender, text, smsPushThreadId(entry.address), "sms-${entry.id}",
-                category = SMS_CATEGORY, extra = routeExtra("sms", route)
-            ) { problem ->
-                if (problem == null) SmsJournal.get(RedmiGatewayApp.instance).markPushed(entry.id)
-                else Log.w(TAG, "SMS ${entry.id} alert not accepted: $problem")
+            executeWithEarlyWakeRelease(wake) { onComplete ->
+                if (deliveredSmsSeq >= entry.seq) return@executeWithEarlyWakeRelease false
+                if (!ApnsSender.alertsReady) {
+                    Log.i(TAG, "SMS ${entry.id} not pushed: no APNs key or iPhone alert token")
+                    return@executeWithEarlyWakeRelease false
+                }
+                val sender = contactName(entry.address) ?: entry.address.ifBlank { "Bilinmeyen" }
+                val text = smsPushBody(smsContentInPush, entry.body)
+                val route = JSONObject().put("address", entry.address).put("gid", entry.id)
+                ApnsSender.sendAlert(
+                    sender, text, smsPushThreadId(entry.address), "sms-${entry.id}",
+                    category = SMS_CATEGORY, extra = routeExtra("sms", route)
+                ) { problem ->
+                    try {
+                        if (problem == null) SmsJournal.get(RedmiGatewayApp.instance).markPushed(entry.id)
+                        else Log.w(TAG, "SMS ${entry.id} alert not accepted: $problem")
+                    } finally {
+                        onComplete()
+                    }
+                }
+                true
             }
         }, FALLBACK_DELAY_MS)
     }
@@ -156,19 +163,26 @@ object PushNotifier : CallManager.CallListener, CallJournal.Listener, SmsJournal
         }
         wake.stayAwakeFor(FALLBACK_DELAY_MS + 2_000L)
         handler.postDelayed({
-            if (deliveredCallSeq >= entry.seq) return@postDelayed
-            if (!ApnsSender.alertsReady) {
-                Log.i(TAG, "Missed call ${entry.logId} not pushed: no APNs key or iPhone alert token")
-                return@postDelayed
-            }
-            val caller = contactName(entry.number) ?: entry.number.ifBlank { "Gizli numara" }
-            val route = JSONObject().put("number", entry.number).put("logId", entry.logId)
-            ApnsSender.sendAlert(
-                "Cevapsız arama", caller, MISSED_THREAD_ID, "call-${entry.logId}",
-                category = MISSED_CATEGORY, extra = routeExtra("recents", route)
-            ) { problem ->
-                if (problem == null) CallJournal.get(RedmiGatewayApp.instance).markPushed(entry.logId)
-                else Log.w(TAG, "Missed call ${entry.logId} alert not accepted: $problem")
+            executeWithEarlyWakeRelease(wake) { onComplete ->
+                if (deliveredCallSeq >= entry.seq) return@executeWithEarlyWakeRelease false
+                if (!ApnsSender.alertsReady) {
+                    Log.i(TAG, "Missed call ${entry.logId} not pushed: no APNs key or iPhone alert token")
+                    return@executeWithEarlyWakeRelease false
+                }
+                val caller = contactName(entry.number) ?: entry.number.ifBlank { "Gizli numara" }
+                val route = JSONObject().put("number", entry.number).put("logId", entry.logId)
+                ApnsSender.sendAlert(
+                    "Cevapsız arama", caller, MISSED_THREAD_ID, "call-${entry.logId}",
+                    category = MISSED_CATEGORY, extra = routeExtra("recents", route)
+                ) { problem ->
+                    try {
+                        if (problem == null) CallJournal.get(RedmiGatewayApp.instance).markPushed(entry.logId)
+                        else Log.w(TAG, "Missed call ${entry.logId} alert not accepted: $problem")
+                    } finally {
+                        onComplete()
+                    }
+                }
+                true
             }
         }, FALLBACK_DELAY_MS)
     }
@@ -236,6 +250,20 @@ object PushNotifier : CallManager.CallListener, CallJournal.Listener, SmsJournal
                 if (c.moveToFirst()) c.getString(0) else null
             }
         }.getOrNull()
+    }
+}
+
+internal fun executeWithEarlyWakeRelease(
+    wake: com.ilkay.redmigateway.service.ShortWake,
+    block: (onComplete: () -> Unit) -> Boolean,
+) {
+    val released = java.util.concurrent.atomic.AtomicBoolean(false)
+    val releaseOnce = { if (released.compareAndSet(false, true)) wake.release() }
+    var dispatchedAsync = false
+    try {
+        dispatchedAsync = block(releaseOnce)
+    } finally {
+        if (!dispatchedAsync) releaseOnce()
     }
 }
 

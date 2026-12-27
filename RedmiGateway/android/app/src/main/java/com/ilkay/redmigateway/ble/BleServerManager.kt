@@ -588,6 +588,7 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
         com.ilkay.redmigateway.service.IPhoneReachability.removeListener(reachabilityListener)
         mainHandler.removeCallbacks(reconnectPulse)
         pulseScheduled = false
+        nextPulseFromNews = false
         pulseUntil = 0L
         mainHandler.removeCallbacks(socketNudge)
         mainHandler.removeCallbacks(socketHealthyCheck)
@@ -880,10 +881,17 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
     /** When the iPhone's current link came up, or null while it has none; main thread only. */
     private var linkedSince: Long? = null
     private var pulseScheduled = false
-    private val reconnectPulse = Runnable { pulseScheduled = false; pulse() }
+    private var nextPulseFromNews = false
+    private val reconnectPulse = Runnable {
+        pulseScheduled = false
+        val fromNews = nextPulseFromNews
+        nextPulseFromNews = false
+        pulse(fromNews)
+    }
 
-    private fun schedulePulse(delayMs: Long) {
+    private fun schedulePulse(delayMs: Long, fromNews: Boolean = false) {
         mainHandler.removeCallbacks(reconnectPulse)
+        nextPulseFromNews = fromNews
         pulseScheduled = true
         mainHandler.postDelayed(reconnectPulse, delayMs)
     }
@@ -897,7 +905,7 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
             if (iPhoneLinked() || !shouldBeRunning || PairingStore.pairedClient() == null) return@post
             if (android.os.SystemClock.elapsedRealtime() < pulseUntil) return@post
             Log.i(TAG, "New $what while the iPhone has no link; waking it")
-            schedulePulse(0)
+            schedulePulse(0, fromNews = true)
         }
     }
 
@@ -910,6 +918,7 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
                 if (reconnectPulses > 0 || pulseUntil != 0L) Log.i(TAG, "iPhone linked again; reconnect pulses stop")
                 mainHandler.removeCallbacks(reconnectPulse)
                 pulseScheduled = false
+                nextPulseFromNews = false
                 // The count survives a link: only one that held starts the backoff over (below).
                 if (linked) { if (linkedSince == null) linkedSince = now } else reconnectPulses = 0
                 pulseUntil = 0L
@@ -919,10 +928,13 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
                 linkedSince = null
                 val (count, delay) = ReconnectPulsePolicy.afterLinkEnds(heldMs, reconnectPulses)
                 reconnectPulses = count
+                val hasActiveCall = CallManager.currentCallState !in setOf("idle", "disconnected") ||
+                    CallManager.waitingCallId != null
                 if (quick) {
                     // The app turned call-state updates off: it was swiped away. Wake it at once.
+                    reconnectPulses = ReconnectPulsePolicy.resetCount()
                     schedulePulse(SWIPED_AWAY_GRACE_MS)
-                } else if (!pulseScheduled) {
+                } else if (!pulseScheduled && ReconnectPulsePolicy.shouldScheduleIdlePulse(reconnectPulses, hasActiveCall)) {
                     // After a link that worked, a short grace: Bluetooth restarts and range blips
                     // reconnect by themselves. After a woken app that iOS suspended again, the backoff.
                     schedulePulse(delay)
@@ -951,22 +963,30 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
         }
     }
 
-    private fun pulse() {
+    private fun pulse(fromNews: Boolean = false) {
         if (iPhoneLinked() || !shouldBeRunning || PairingStore.pairedClient() == null) return
-        reconnectPulses++
-        Log.i(TAG, "iPhone has no link; reconnect pulse $reconnectPulses")
+        val hasActiveCall = CallManager.currentCallState !in setOf("idle", "disconnected") ||
+            CallManager.waitingCallId != null
+        if (!fromNews && !ReconnectPulsePolicy.shouldScheduleIdlePulse(reconnectPulses, hasActiveCall)) {
+            Log.i(TAG, "iPhone has no link; idle reconnect pulses capped at $reconnectPulses")
+            return
+        }
+        if (!fromNews) reconnectPulses++
+        Log.i(
+            TAG,
+            if (fromNews) "iPhone has no link; news wake pulse"
+            else "iPhone has no link; reconnect pulse $reconnectPulses/${ReconnectPulsePolicy.MAX_IDLE_PULSES}"
+        )
         pulseUntil = android.os.SystemClock.elapsedRealtime() + PULSE_MS
         updateCallBeacon()
-        // Pulses keep coming until a link returns, but idling costs battery on both phones: the
-        // iPhone connects, iOS suspends it about fifty milliseconds later, the next pulse wakes it
-        // again. Measured on 17.10.2026 while the phone simply sat there: 15 "iPhone connected" and
-        // 8 reconnect pulses in one hour, and the log shows the loop directly (14:21:05 "iPhone
-        // linked again", 22 ms later "iPhone has no link; BLE advertising on"). Nothing is lost by
-        // waiting longer: an incoming or outgoing call lights the beacon from updateCallBeacon at
-        // once, and new SMS/missed calls still pulse immediately through wakeForNews.
-        // So: a link that just blipped comes back in three minutes, a phone that is probably out of
-        // the room waits ten, and one that has been gone for half an hour waits thirty.
-        schedulePulse(PULSE_MS + ReconnectPulsePolicy.pauseAfterPulse(reconnectPulses))
+        // Pulses back off and cap at MAX_IDLE_PULSES while idle overnight so the +1 dBm beacon
+        // does not wake a sleeping iPhone every 30 minutes all night. Calls, new SMS/missed-call
+        // news, and real iPhone link recoveries reset or bypass the cap immediately.
+        if (ReconnectPulsePolicy.shouldScheduleIdlePulse(reconnectPulses, hasActiveCall)) {
+            schedulePulse(PULSE_MS + ReconnectPulsePolicy.pauseAfterPulse(reconnectPulses))
+        } else {
+            Log.i(TAG, "Idle reconnect pulses reached cap (${ReconnectPulsePolicy.MAX_IDLE_PULSES}); pausing overnight beacon bursts")
+        }
         mainHandler.postDelayed({ updateCallBeacon() }, PULSE_MS + 100)
     }
 
@@ -985,6 +1005,12 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
         }
     }
 
+    private fun isAudioOnRedmiNow(): Boolean =
+        com.ilkay.redmigateway.audio.CallAudioRelay.owner == com.ilkay.redmigateway.audio.CallAudioRelay.Owner.REDMI
+
+    private fun isIncomingRingingNow(): Boolean =
+        CallManager.currentCallState == "ringing" && CallManager.currentDirection == "incoming"
+
     private fun needsSocketWakeNow(now: Long): Boolean {
         clearDeliveredJournalPending()
         val hasLiveCall = CallManager.currentCallState !in setOf("idle", "disconnected")
@@ -997,7 +1023,14 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
             deliveredSmsSeq = com.ilkay.redmigateway.push.PushNotifier.deliveredSmsSeq,
             journalNudgeAttempts = journalNudgeAttempts,
         )
-        return CallWakePolicy.needsSocketWake(hasLiveCall, hasWaitingCall, transferActive, journalDelta)
+        return CallWakePolicy.needsSocketWake(
+            hasLiveCall = hasLiveCall,
+            hasWaitingCall = hasWaitingCall,
+            transferWakeActive = transferActive,
+            hasUndeliveredJournal = journalDelta,
+            audioOnRedmi = isAudioOnRedmiNow(),
+            isIncomingRinging = isIncomingRingingNow(),
+        )
     }
 
     private fun confirmSocketHealthy() {
@@ -1011,6 +1044,7 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
         if (CallWakePolicy.isSocketHealthy(since, hasSocket = true, nowMs = now, thresholdMs = SOCKET_HEALTHY_MS)) {
             if (socketNudges > 0) Log.i(TAG, "Socket healthy for ${(now - since) / 1000}s; wakes reset")
             socketNudges = 0
+            reconnectPulses = ReconnectPulsePolicy.resetCount()
             com.ilkay.redmigateway.push.CallWakePush.noteSocketHealthy()
         } else {
             val remaining = (SOCKET_HEALTHY_MS - (now - since)).coerceAtLeast(1_000L)
@@ -1021,8 +1055,8 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
 
     /**
      * Wakes a Bluetooth-linked iPhone whose WebSocket is closed, ONLY when something active needs
-     * the control socket (live/waiting call, audio transfer, or genuinely undelivered journal delta).
-     * When idle, BLE-only is the healthy sleep state and nothing is sent.
+     * the control socket (incoming/waiting call, iPhone-owned call, audio transfer, or genuinely
+     * undelivered journal delta). When idle or during a Redmi-only call, nothing is sent.
      */
     private fun nudgeMissingSocket() {
         if (!shouldBeRunning || PairingStore.pairedClient() == null) return
@@ -1038,6 +1072,8 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
         val hasLiveCall = CallManager.currentCallState !in setOf("idle", "disconnected")
         val hasWaitingCall = CallManager.waitingCallId != null
         val transferActive = now < transferWakeUntil
+        val audioOnRedmi = isAudioOnRedmiNow()
+        val isIncomingRinging = isIncomingRingingNow()
         val journalDelta = CallWakePolicy.hasUndeliveredJournalDelta(
             pendingCallSeq = pendingJournalCallSeq,
             deliveredCallSeq = com.ilkay.redmigateway.push.PushNotifier.deliveredCallSeq,
@@ -1045,7 +1081,15 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
             deliveredSmsSeq = com.ilkay.redmigateway.push.PushNotifier.deliveredSmsSeq,
             journalNudgeAttempts = journalNudgeAttempts,
         )
-        if (!CallWakePolicy.needsSocketWake(hasLiveCall, hasWaitingCall, transferActive, journalDelta)) {
+        if (!CallWakePolicy.needsSocketWake(
+                hasLiveCall = hasLiveCall,
+                hasWaitingCall = hasWaitingCall,
+                transferWakeActive = transferActive,
+                hasUndeliveredJournal = journalDelta,
+                audioOnRedmi = audioOnRedmi,
+                isIncomingRinging = isIncomingRinging,
+            )
+        ) {
             return
         }
         val characteristic = charState
@@ -1053,7 +1097,8 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
             Log.i(TAG, "Socket missing but the state characteristic is not ready; not nudging")
             return
         }
-        if (!hasLiveCall && !hasWaitingCall && !transferActive && journalDelta) {
+        val liveCallNeedsWake = hasLiveCall && (isIncomingRinging || !audioOnRedmi)
+        if (!liveCallNeedsWake && !hasWaitingCall && !transferActive && journalDelta) {
             journalNudgeAttempts++
         }
         socketNudges++
@@ -1061,9 +1106,11 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
             transferActive = transferActive,
             hasLiveCall = hasLiveCall,
             hasWaitingCall = hasWaitingCall,
+            audioOnRedmi = audioOnRedmi,
+            isIncomingRinging = isIncomingRinging,
         )
         // Never silent: this line is how anyone can tell the nudge is happening at all.
-        Log.i(TAG, "iPhone holds a Bluetooth link but no socket; urgent wake nudge $socketNudges (transfer=$transferActive live=$hasLiveCall waiting=$hasWaitingCall)")
+        Log.i(TAG, "iPhone holds a Bluetooth link but no socket; urgent wake nudge $socketNudges (transfer=$transferActive live=$hasLiveCall waiting=$hasWaitingCall onRedmi=$audioOnRedmi ringing=$isIncomingRinging)")
         notifyCharacteristicToSubscribers(characteristic, buildStateBytes())
         com.ilkay.redmigateway.push.CallWakePush.wakeMissingSocket(urgent = true, bypassBackoff = bypassBackoff)
         // Back off as the count grows while the urgent reason remains active.
@@ -1355,10 +1402,19 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
     override fun onCallStateChanged(callId: String, state: String, number: String?) {
         charState?.let { notifyCharacteristicToSubscribers(it, buildStateBytes()) }
         mainHandler.post {
+            val isLive = state !in setOf("idle", "disconnected")
+            if (isLive) {
+                reconnectPulses = ReconnectPulsePolicy.resetCount()
+            } else if (!iPhoneLinked() && !pulseScheduled && shouldBeRunning && PairingStore.pairedClient() != null) {
+                if (ReconnectPulsePolicy.shouldScheduleIdlePulse(reconnectPulses)) {
+                    schedulePulse(ReconnectPulsePolicy.GRACE_MS)
+                }
+            }
             updateCallBeacon()
-            if (state !in setOf("idle", "disconnected") &&
+            if (isLive &&
                 com.ilkay.redmigateway.service.GatewayService.authenticatedClientCount() == 0 &&
-                listeningCentrals() > 0) {
+                listeningCentrals() > 0 &&
+                needsSocketWakeNow(android.os.SystemClock.elapsedRealtime())) {
                 scheduleSocketNudge(SOCKET_NUDGE_FIRST_MS)
             }
         }
@@ -1372,6 +1428,9 @@ class BleServerManager(private val context: Context) : CallManager.CallListener,
     override fun onWaitingCallChanged(callId: String?, number: String?) {
         charState?.let { notifyCharacteristicToSubscribers(it, buildStateBytes()) }
         mainHandler.post {
+            if (callId != null) {
+                reconnectPulses = ReconnectPulsePolicy.resetCount()
+            }
             updateCallBeacon()
             if (callId != null &&
                 com.ilkay.redmigateway.service.GatewayService.authenticatedClientCount() == 0 &&

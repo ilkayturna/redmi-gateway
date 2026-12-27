@@ -193,15 +193,22 @@ internal fun canSendSocketWake(
 }
 
 /**
- * Live/waiting calls and user-initiated audio transfers must never be starved by a 15-minute
- * background journal wake backoff (iOS closes sockets ~1s after finishCatchUp so SOCKET_HEALTHY_MS
- * never resets socketWakeCount).
+ * Incoming ringing calls, waiting calls, user-initiated audio transfers, and calls whose audio is
+ * owned/preparing for the iPhone must never be starved by a 15-minute background journal wake
+ * backoff (iOS closes sockets ~1s after finishCatchUp so SOCKET_HEALTHY_MS never resets
+ * socketWakeCount). Active calls staying on the Redmi ([audioOnRedmi] = true, not incoming
+ * ringing, not transferring) must NOT bypass backoff into a 4-second silent push loop.
  */
 internal fun shouldBypassSocketWakeBackoff(
     transferActive: Boolean,
     hasLiveCall: Boolean,
     hasWaitingCall: Boolean,
-): Boolean = transferActive || hasLiveCall || hasWaitingCall
+    audioOnRedmi: Boolean = false,
+    isIncomingRinging: Boolean = false,
+): Boolean {
+    val liveCallNeedsBypass = hasLiveCall && (isIncomingRinging || !audioOnRedmi)
+    return transferActive || liveCallNeedsBypass || hasWaitingCall
+}
 
 internal fun idleWakePauseMs(sent: Int): Long = when {
     sent < 3 -> 60_000L

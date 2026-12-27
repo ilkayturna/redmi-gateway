@@ -3,6 +3,7 @@ package com.ilkay.redmigateway.service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -79,6 +80,12 @@ object SmartHotspot {
     private var lastRecordedAction: HotspotAction? = null
     private val backoff = HashMap<String, Long>()
     private var started = false
+    private val wifiToggleObserver = object : ContentObserver(handler) {
+        override fun onChange(selfChange: Boolean) {
+            handler.post { evaluate() }
+        }
+    }
+    private val reachabilityListener: () -> Unit = { handler.post { evaluate() } }
 
     private val prefs get() = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -132,6 +139,14 @@ object SmartHotspot {
             .build()
         runCatching { connectivity().registerNetworkCallback(request, callback) }
             .onFailure { Log.w(TAG, "Wi-Fi callback not registered: ${it.javaClass.simpleName}") }
+        runCatching {
+            context.contentResolver.registerContentObserver(
+                Settings.Global.getUriFor(Settings.Global.WIFI_ON),
+                false,
+                wifiToggleObserver,
+            )
+        }.onFailure { Log.w(TAG, "wifi_on observer not registered: ${it.javaClass.simpleName}") }
+        IPhoneReachability.addListener(reachabilityListener)
         handler.post { evaluate() }
         Log.i(TAG, "Started (enabled=${prefs.getBoolean(KEY_ENABLED, true)}, known=${knownNetworks.size})")
     }
@@ -142,6 +157,10 @@ object SmartHotspot {
         stopTicker()
         handler.removeCallbacks(startHotspotCheck)
         handler.removeCallbacks(stableCheck)
+        IPhoneReachability.removeListener(reachabilityListener)
+        runCatching {
+            (appContext ?: context).contentResolver.unregisterContentObserver(wifiToggleObserver)
+        }.onFailure { Log.w(TAG, "wifi_on observer not unregistered: ${it.javaClass.simpleName}") }
         val cm = (appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager) ?: connectivity()
         runCatching { cm.unregisterNetworkCallback(callback) }
             .onFailure { Log.w(TAG, "Wi-Fi callback not unregistered: ${it.javaClass.simpleName}") }
@@ -240,13 +259,24 @@ object SmartHotspot {
         tickerRunning = false
     }
 
-    private fun syncTicker(enabledNow: Boolean, wifi: Boolean, hotspot: Boolean, tryingNow: Boolean) {
-        if (shouldRunHotspotTicker(enabledNow, wifi, hotspot, tryingNow)) {
+    private fun syncTicker(
+        enabledNow: Boolean,
+        wifi: Boolean,
+        hotspot: Boolean,
+        tryingNow: Boolean,
+        wifiToggleOn: Boolean,
+        iphoneReachable: Boolean,
+        inCall: Boolean,
+    ) {
+        if (shouldRunHotspotTicker(enabledNow, wifi, hotspot, tryingNow, wifiToggleOn, iphoneReachable, inCall)) {
             startTicker()
         } else {
             stopTicker()
         }
     }
+
+    private fun isIPhoneReachableNow(): Boolean =
+        com.ilkay.redmigateway.ble.BleServerManager.linkedCentrals() > 0 || GatewayService.hasAuthenticatedClient()
 
     private fun resetScanBackoff() {
         consecutiveScanMisses = 0
@@ -283,6 +313,9 @@ object SmartHotspot {
             return
         }
         val hotspot = isHotspotOn()
+        val wifiToggleOn = wifiEnabledByUser()
+        val iphoneReachable = isIPhoneReachableNow()
+        val inCall = isCallActiveNow()
 
         trying?.let { ssid ->
             when {
@@ -292,23 +325,35 @@ object SmartHotspot {
                     trying = null
                 }
                 now > tryDeadline -> {
-                    Log.i(TAG, "Could not join $ssid; hotspot back on")
-                    // HotspotRestarter drops a repeat within two minutes, so on 30.10.2026 07:08 the
-                    // file read as if the hotspot had stayed off for two hours.
-                    com.ilkay.redmigateway.journal.DiagnosticsLog.record(TAG, "Could not join $ssid; hotspot back on")
                     backoff[ssid] = now + BACKOFF_MS
                     trying = null
-                    HotspotRestarter.startIfNeeded(context)
+                    if (iphoneReachable || inCall) {
+                        Log.i(TAG, "Could not join $ssid; hotspot back on")
+                        // HotspotRestarter drops a repeat within two minutes, so on 30.10.2026 07:08 the
+                        // file read as if the hotspot had stayed off for two hours.
+                        com.ilkay.redmigateway.journal.DiagnosticsLog.record(TAG, "Could not join $ssid; hotspot back on")
+                        HotspotRestarter.startIfNeeded(context)
+                    } else {
+                        Log.i(TAG, "Could not join $ssid; iPhone absent, leaving hotspot off")
+                        com.ilkay.redmigateway.journal.DiagnosticsLog.record(TAG, "Could not join $ssid; iPhone absent, leaving hotspot off")
+                    }
                 }
             }
-            syncTicker(enabledNow = true, wifi = wifi, hotspot = hotspot, tryingNow = trying != null)
+            syncTicker(
+                enabledNow = true,
+                wifi = wifi,
+                hotspot = hotspot,
+                tryingNow = trying != null,
+                wifiToggleOn = wifiToggleOn,
+                iphoneReachable = iphoneReachable,
+                inCall = inCall,
+            )
             return
         }
 
         // Turning the hotspot off would cut the iPhone's link mid-call, so that waits until the call
-        // is over. Turning it on never hurts: the Wi-Fi is already gone, and the hotspot gives the
-        // iPhone its way back to the call audio.
-        val inCall = isCallActiveNow()
+        // is over. Turning it on never hurts when the iPhone is reachable (or a call is active):
+        // the Wi-Fi is already gone, and the hotspot gives the iPhone its way back.
         val action = decideHotspotAction(
             enabled = true,
             wifi = wifi,
@@ -316,6 +361,7 @@ object SmartHotspot {
             inCall = inCall,
             wifiStableMs = if (wifi) now - wifiSince else 0L,
             lostForMs = if (wifi) 0L else now - lostSince,
+            iphoneReachable = iphoneReachable,
         )
         when (action) {
             HotspotAction.STOP_HOTSPOT -> {
@@ -329,12 +375,22 @@ object SmartHotspot {
                 lostSince = now
             }
             HotspotAction.TRY_KNOWN_NETWORK -> {
-                recordDecision(action, "Wi-Fi lost; trying a known network before falling back to the hotspot")
-                tryKnownNetwork(now)
+                if (wifiToggleOn) {
+                    recordDecision(action, "Wi-Fi lost; trying a known network before falling back to the hotspot")
+                    tryKnownNetwork(now)
+                }
             }
             HotspotAction.NONE -> Unit
         }
-        syncTicker(enabledNow = true, wifi = wifi, hotspot = hotspot, tryingNow = trying != null)
+        syncTicker(
+            enabledNow = true,
+            wifi = wifi,
+            hotspot = hotspot,
+            tryingNow = trying != null,
+            wifiToggleOn = wifiToggleOn,
+            iphoneReachable = iphoneReachable,
+            inCall = inCall,
+        )
     }
 
     /**
@@ -361,6 +417,12 @@ object SmartHotspot {
         val clientConnected = GatewayService.hasAuthenticatedClient()
         // A running call is never interrupted: no scan, no hotspot change (data rule 3).
         if (isCallActiveNow()) return
+        // When the stored Wi-Fi toggle is off (wifi_on == 0), Android will not bring STA back
+        // up after stopping the hotspot, so periodic scanning only drains battery.
+        if (!wifiEnabledByUser()) {
+            stopTicker()
+            return
+        }
 
         val known = knownNetworks
         if (known.isEmpty()) return
@@ -498,15 +560,27 @@ internal enum class HotspotAction { NONE, STOP_HOTSPOT, START_HOTSPOT, TRY_KNOWN
 
 /**
  * Whether the 20-second periodic ticker needs to keep running after an evaluation pass.
- * When connected to validated Wi-Fi with the hotspot off (and not mid-handover),
- * ConnectivityManager.NetworkCallback handles Wi-Fi loss, so periodic polling is stopped.
+ * - Stops when disabled, or when the user's Wi-Fi toggle is off (`wifi_on == 0`) outside an active
+ *   handover (ContentObserver on `wifi_on` re-arms immediately when Wi-Fi is switched back on).
+ * - Stops when on validated Wi-Fi with the hotspot off (NetworkCallback handles Wi-Fi loss).
+ * - Stops when off Wi-Fi with the hotspot off and the iPhone absent with no active call
+ *   (IPhoneReachability listener re-arms when the iPhone returns).
  */
 internal fun shouldRunHotspotTicker(
     enabled: Boolean,
     wifi: Boolean,
     hotspot: Boolean,
     trying: Boolean,
-): Boolean = enabled && (!wifi || hotspot || trying)
+    wifiToggleOn: Boolean = true,
+    iphoneReachable: Boolean = true,
+    inCall: Boolean = false,
+): Boolean {
+    if (!enabled) return false
+    if (trying) return true
+    if (!wifiToggleOn) return false
+    if (wifi) return hotspot
+    return hotspot || iphoneReachable || inCall
+}
 
 /**
  * Progressive Wi-Fi scan cadence while outside on hotspot with no known SSID in range:
@@ -569,13 +643,14 @@ internal fun decideHotspotAction(
     inCall: Boolean,
     wifiStableMs: Long,
     lostForMs: Long,
+    iphoneReachable: Boolean = true,
 ): HotspotAction {
     if (!enabled) return HotspotAction.NONE
     return when {
         // Off to save mobile data, but only once the network has proven stable and never mid-call.
         wifi && hotspot && !inCall && wifiStableMs >= SmartHotspot.STABLE_MS -> HotspotAction.STOP_HOTSPOT
-        // Back on so the iPhone can reach this Redmi. This one is allowed during a call.
-        !wifi && !hotspot && lostForMs >= SmartHotspot.LOST_MS -> HotspotAction.START_HOTSPOT
+        // Back on so the iPhone can reach this Redmi (skip when iPhone is absent and no call is active).
+        !wifi && !hotspot && lostForMs >= SmartHotspot.LOST_MS && (iphoneReachable || inCall) -> HotspotAction.START_HOTSPOT
         // While the hotspot is up, keep looking for a known network to hand back to.
         !wifi && hotspot && !inCall -> HotspotAction.TRY_KNOWN_NETWORK
         else -> HotspotAction.NONE

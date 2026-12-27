@@ -53,6 +53,8 @@ class GatewayService : Service(), GatewayWebSocketServer.ServerListener {
         private const val SERVER_HEALTHY_MS = 5 * 60_000L
         /** Health is re-evaluated this often while the service runs (docs/WAVE1-CONTRACT.md section 4). */
         private const val HEALTH_INTERVAL_MS = 15 * 60_000L
+        /** Coalesced follow-up after SoftAP state broadcast in case wlan2/ap0 IPv4 binds slightly late. */
+        private const val HOTSPOT_IP_FOLLOWUP_DELAY_MS = 1_000L
 
         const val ACTION_START = "com.ilkay.redmigateway.ACTION_START"
         const val ACTION_STOP = "com.ilkay.redmigateway.ACTION_STOP"
@@ -107,7 +109,40 @@ class GatewayService : Service(), GatewayWebSocketServer.ServerListener {
     private val postPendingNotification = Runnable {
         val text = pendingNotificationText ?: return@Runnable
         pendingNotificationText = null
+        val inCall = CallManager.currentCallState !in setOf("idle", "disconnected")
+        if (text == lastPostedNotificationText && inCall == lastPostedInCall) return@Runnable
+        if (!isScreenInteractive() && inCall == lastPostedInCall) return@Runnable
         postNotificationNow(text)
+    }
+    private var screenOnReceiverRegistered = false
+    private val screenOnReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_SCREEN_ON && isRunning) {
+                handler.post { if (isRunning) updateNotification(statusText()) }
+            }
+        }
+    }
+    private var wifiApStateReceiverRegistered = false
+    private var pendingHotspotApState = -1
+    private val hotspotNetworkFollowUp = Runnable {
+        val apState = pendingHotspotApState
+        pendingHotspotApState = -1
+        if (!isRunning || apState == -1) return@Runnable
+        propagateHotspotState(apState)
+    }
+    private val wifiApStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != WIFI_AP_STATE_CHANGED_ACTION || !isRunning) return
+            val apState = intent.getIntExtra(EXTRA_WIFI_AP_STATE, -1)
+            if (!shouldRefreshNetworkForWifiApState(apState)) return
+            handler.post {
+                if (!isRunning) return@post
+                propagateHotspotState(apState)
+                pendingHotspotApState = apState
+                handler.removeCallbacks(hotspotNetworkFollowUp)
+                handler.postDelayed(hotspotNetworkFollowUp, HOTSPOT_IP_FOLLOWUP_DELAY_MS)
+            }
+        }
     }
 
     // Health re-evaluation (main thread only). The timer counts uptime, so in deep sleep it waits
@@ -184,7 +219,9 @@ class GatewayService : Service(), GatewayWebSocketServer.ServerListener {
         }
 
         Log.i(TAG, "Starting Gateway Service...")
-        val notification = buildNotification(statusText())
+        val initialText = statusText()
+        val initialInCall = CallManager.currentCallState !in setOf("idle", "disconnected")
+        val notification = buildNotification(initialText)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -194,6 +231,9 @@ class GatewayService : Service(), GatewayWebSocketServer.ServerListener {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        lastPostedNotificationText = initialText
+        lastPostedInCall = initialInCall
+        lastPostedNotificationAt = SystemClock.elapsedRealtime()
 
         try {
             val bleManager = BleServerManager(this)
@@ -211,6 +251,8 @@ class GatewayService : Service(), GatewayWebSocketServer.ServerListener {
             CallAudioRelay.clearStaleIsolation(this)
             IPhoneReachability.addListener(reachabilityListener)
             registerBatteryReceiver()
+            registerScreenOnReceiver()
+            registerWifiApStateReceiver()
             isRunning = true
             CallManager.log("Gateway Foreground Service started on port 8787")
         } catch (e: Exception) {
@@ -263,7 +305,13 @@ class GatewayService : Service(), GatewayWebSocketServer.ServerListener {
         handler.removeCallbacks(restoreHotspot)
         handler.removeCallbacks(restartServer)
         handler.removeCallbacks(healthTick)
+        handler.removeCallbacks(postPendingNotification)
+        handler.removeCallbacks(hotspotNetworkFollowUp)
+        pendingNotificationText = null
+        pendingHotspotApState = -1
         unregisterBatteryReceiver()
+        unregisterScreenOnReceiver()
+        unregisterWifiApStateReceiver()
         peripheralsStarted = false
         serverRestarts = 0
         SmartHotspot.stop(this)
@@ -367,6 +415,59 @@ class GatewayService : Service(), GatewayWebSocketServer.ServerListener {
         lastBatteryBand = null
     }
 
+    private fun registerScreenOnReceiver() {
+        if (screenOnReceiverRegistered) return
+        runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(
+                this,
+                screenOnReceiver,
+                IntentFilter(Intent.ACTION_SCREEN_ON),
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            screenOnReceiverRegistered = true
+        }.onFailure { Log.w(TAG, "Screen-on receiver not registered", it) }
+    }
+
+    private fun unregisterScreenOnReceiver() {
+        if (!screenOnReceiverRegistered) return
+        runCatching { unregisterReceiver(screenOnReceiver) }
+            .onFailure { Log.w(TAG, "Screen-on receiver not unregistered", it) }
+        screenOnReceiverRegistered = false
+    }
+
+    private fun propagateHotspotState(apState: Int) {
+        handleWifiApStateChange(
+            apState = apState,
+            resolveIp = { com.ilkay.redmigateway.ble.NetworkUtils.getLocalIPv4Address() },
+            updateActiveIp = { ip -> bleServerManager?.updateActiveIp(ip) },
+            refreshNsd = { reason -> nsdDiscoveryManager?.refreshLocalNetwork(reason) },
+        )
+    }
+
+    private fun registerWifiApStateReceiver() {
+        if (wifiApStateReceiverRegistered) return
+        runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(
+                this,
+                wifiApStateReceiver,
+                IntentFilter(WIFI_AP_STATE_CHANGED_ACTION),
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            wifiApStateReceiverRegistered = true
+        }.onFailure { Log.w(TAG, "Wi-Fi AP state receiver not registered", it) }
+    }
+
+    private fun unregisterWifiApStateReceiver() {
+        if (!wifiApStateReceiverRegistered) return
+        runCatching { unregisterReceiver(wifiApStateReceiver) }
+            .onFailure { Log.w(TAG, "Wi-Fi AP state receiver not unregistered", it) }
+        wifiApStateReceiverRegistered = false
+    }
+
+    private fun isScreenInteractive(): Boolean = runCatching {
+        (getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager)?.isInteractive ?: true
+    }.getOrDefault(true)
+
     private fun buildNotification(text: String): Notification {
         // The ongoing notification always leads back to the call while one exists.
         val inCall = CallManager.currentCallState !in setOf("idle", "disconnected")
@@ -391,20 +492,36 @@ class GatewayService : Service(), GatewayWebSocketServer.ServerListener {
 
     private fun updateNotification(text: String) {
         val inCall = CallManager.currentCallState !in setOf("idle", "disconnected")
-        if (text == lastPostedNotificationText && inCall == lastPostedInCall && pendingNotificationText == null) return
-        val inCallFlipped = lastPostedInCall != null && inCall != lastPostedInCall
-        val waitMs = lastPostedNotificationAt + NOTIFICATION_MIN_INTERVAL_MS - SystemClock.elapsedRealtime()
-        if (waitMs <= 0L || inCallFlipped) {
-            handler.removeCallbacks(postPendingNotification)
-            pendingNotificationText = null
-            postNotificationNow(text)
-            return
+        val now = SystemClock.elapsedRealtime()
+        val elapsed = if (lastPostedNotificationAt == 0L) Long.MAX_VALUE else (now - lastPostedNotificationAt).coerceAtLeast(0L)
+        when (
+            decideNotificationPost(
+                text = text,
+                inCall = inCall,
+                lastPostedText = lastPostedNotificationText,
+                lastPostedInCall = lastPostedInCall,
+                elapsedSinceLastPostMs = elapsed,
+                minIntervalMs = NOTIFICATION_MIN_INTERVAL_MS,
+                screenInteractive = isScreenInteractive(),
+            )
+        ) {
+            NotificationPostAction.SKIP,
+            NotificationPostAction.DEFER_UNTIL_SCREEN_ON -> {
+                handler.removeCallbacks(postPendingNotification)
+                pendingNotificationText = null
+            }
+            NotificationPostAction.POST_NOW -> {
+                handler.removeCallbacks(postPendingNotification)
+                pendingNotificationText = null
+                postNotificationNow(text)
+            }
+            NotificationPostAction.DEFER_INTERVAL -> {
+                pendingNotificationText = text
+                handler.removeCallbacks(postPendingNotification)
+                val waitMs = (lastPostedNotificationAt + NOTIFICATION_MIN_INTERVAL_MS - now).coerceAtLeast(1L)
+                handler.postDelayed(postPendingNotification, waitMs)
+            }
         }
-        // The state is flapping faster than a person can read it: keep only the newest text and
-        // let one post cover every change that arrived inside the window.
-        pendingNotificationText = text
-        handler.removeCallbacks(postPendingNotification)
-        handler.postDelayed(postPendingNotification, waitMs)
     }
 
     private fun postNotificationNow(text: String) {
@@ -424,7 +541,11 @@ class GatewayService : Service(), GatewayWebSocketServer.ServerListener {
         }
         callAudioOnIPhone = callAudio
         try {
-            startForeground(NOTIFICATION_ID, buildNotification(statusText()), types)
+            val text = statusText()
+            startForeground(NOTIFICATION_ID, buildNotification(text), types)
+            lastPostedNotificationText = text
+            lastPostedInCall = CallManager.currentCallState !in setOf("idle", "disconnected")
+            lastPostedNotificationAt = SystemClock.elapsedRealtime()
         } catch (error: Exception) {
             Log.w(TAG, "Could not change foreground service types", error)
             CallManager.log("Foreground call audio type rejected: ${error.message}")
@@ -464,4 +585,72 @@ class GatewayService : Service(), GatewayWebSocketServer.ServerListener {
         if (instance === this) instance = null
         super.onDestroy()
     }
+}
+
+internal enum class NotificationPostAction {
+    SKIP,
+    POST_NOW,
+    DEFER_INTERVAL,
+    DEFER_UNTIL_SCREEN_ON,
+}
+
+/**
+ * Decides whether a foreground status notification update should post immediately, wait out the
+ * coalescing interval, defer until the screen wakes, or be skipped altogether.
+ *
+ * While the screen is off, cosmetic reachability flips ("bağlı" <-> "uyuyor") are deferred until
+ * ACTION_SCREEN_ON so they do not wake NotificationManagerService. In-call transitions always post
+ * immediately so tapping the ongoing notification reaches CallActivity or PhoneActivity accurately.
+ */
+internal fun decideNotificationPost(
+    text: String,
+    inCall: Boolean,
+    lastPostedText: String?,
+    lastPostedInCall: Boolean?,
+    elapsedSinceLastPostMs: Long,
+    minIntervalMs: Long,
+    screenInteractive: Boolean,
+): NotificationPostAction {
+    if (text == lastPostedText && inCall == lastPostedInCall) return NotificationPostAction.SKIP
+    val inCallFlipped = lastPostedInCall != null && inCall != lastPostedInCall
+    if (inCallFlipped) return NotificationPostAction.POST_NOW
+    if (!screenInteractive) return NotificationPostAction.DEFER_UNTIL_SCREEN_ON
+    return if (lastPostedText == null || elapsedSinceLastPostMs >= minIntervalMs) {
+        NotificationPostAction.POST_NOW
+    } else {
+        NotificationPostAction.DEFER_INTERVAL
+    }
+}
+
+internal const val WIFI_AP_STATE_CHANGED_ACTION = "android.net.wifi.WIFI_AP_STATE_CHANGED"
+internal const val EXTRA_WIFI_AP_STATE = "wifi_state"
+internal const val WIFI_AP_STATE_DISABLING = 10
+internal const val WIFI_AP_STATE_DISABLED = 11
+internal const val WIFI_AP_STATE_ENABLING = 12
+internal const val WIFI_AP_STATE_ENABLED = 13
+internal const val WIFI_AP_STATE_FAILED = 14
+
+/**
+ * SoftAP enable/disable does not trigger ConnectivityManager's Wi-Fi STA NetworkCallback.
+ * Refresh local IP and NSD only on terminal SoftAP states (ENABLED / DISABLED), ignoring
+ * transient DISABLING / ENABLING / FAILED transitions.
+ */
+internal fun shouldRefreshNetworkForWifiApState(apState: Int): Boolean =
+    apState == WIFI_AP_STATE_ENABLED || apState == WIFI_AP_STATE_DISABLED
+
+/**
+ * Propagates a terminal SoftAP transition to BLE active-IP advertising and NSD refresh without
+ * relaxing [NsdDiscoveryManager.WIFI_NETWORK_FILTER] to cellular or IMS networks.
+ */
+internal fun handleWifiApStateChange(
+    apState: Int,
+    resolveIp: () -> String?,
+    updateActiveIp: (String) -> Unit,
+    refreshNsd: (String) -> Unit,
+): Boolean {
+    if (!shouldRefreshNetworkForWifiApState(apState)) return false
+    val reason = if (apState == WIFI_AP_STATE_ENABLED) "hotspot enabled" else "hotspot disabled"
+    resolveIp()?.let(updateActiveIp)
+    refreshNsd(reason)
+    return true
 }

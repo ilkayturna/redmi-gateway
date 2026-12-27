@@ -63,15 +63,23 @@ internal object CallWakePolicy {
      * Whether a Bluetooth-linked iPhone whose WebSocket is closed actually needs to be woken.
      *
      * iOS intentionally closes the WebSocket ~25s after entering background while keeping BLE up
-     * (healthy idle state). Waking an idle iPhone burns battery and mobile data on both phones;
-     * only wake for a live/waiting call, an in-flight audio transfer, or genuinely undelivered news.
+     * (healthy idle state). When an active call's audio is staying on the Redmi ([audioOnRedmi] = true)
+     * and the call is not incoming-ringing, not waiting, and not transferring, repeatedly nudging
+     * over BLE + APNs creates a 17-25s wake/drop storm. Only wake when a live call genuinely needs
+     * the iPhone (incoming ringing or audio owned/preparing for iPhone), for a waiting call, for
+     * an in-flight audio transfer, or for genuinely undelivered news.
      */
     fun needsSocketWake(
         hasLiveCall: Boolean,
         hasWaitingCall: Boolean,
         transferWakeActive: Boolean,
         hasUndeliveredJournal: Boolean,
-    ): Boolean = hasLiveCall || hasWaitingCall || transferWakeActive || hasUndeliveredJournal
+        audioOnRedmi: Boolean = false,
+        isIncomingRinging: Boolean = false,
+    ): Boolean {
+        val liveCallNeedsWake = hasLiveCall && (isIncomingRinging || !audioOnRedmi)
+        return liveCallNeedsWake || hasWaitingCall || transferWakeActive || hasUndeliveredJournal
+    }
 
     /**
      * Whether a newly arrived SMS or missed-call journal entry has not yet been delivered over

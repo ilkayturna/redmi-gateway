@@ -27,12 +27,26 @@ internal object ReconnectPulsePolicy {
     /** A link that stayed up this long was a real recovery, not a woken app suspended again. */
     const val LINK_HEALTHY_MS = 60_000L
 
+    /**
+     * Maximum unrecovered idle reconnect pulses before pausing overnight HIGH_URGENCY (+1 dBm)
+     * iBeacon bursts when no call is active. Any call event or real iPhone link recovery resets
+     * the budget immediately.
+     */
+    const val MAX_IDLE_PULSES = 12
+
     /** The pause after the [pulses]-th pulse of a run. */
     fun pauseAfterPulse(pulses: Int): Long = when {
         pulses < 3 -> 3 * 60_000L
         pulses < 10 -> 10 * 60_000L
         else -> 30 * 60_000L
     }
+
+    /** Whether another idle reconnect pulse is allowed given [pulsesSent] so far in this run. */
+    fun shouldScheduleIdlePulse(pulsesSent: Int, hasActiveCall: Boolean = false): Boolean =
+        hasActiveCall || pulsesSent < MAX_IDLE_PULSES
+
+    /** Resets the idle reconnect pulse budget on a live call or real link recovery. */
+    fun resetCount(): Int = 0
 
     /**
      * The iPhone's link ended after [heldMs] (null when its start was not seen): the pulse count

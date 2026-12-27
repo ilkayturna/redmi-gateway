@@ -24,6 +24,11 @@ class NsdDiscoveryManager(private val context: Context) {
         private const val DEBOUNCE_MS = 800L
         /** Safety ceiling so MulticastLock never stays held if NSD callbacks never fire. */
         internal const val MULTICAST_LOCK_TIMEOUT_MS = 5_000L
+        /** NSD/mDNS is LAN-only; require Wi-Fi transport so cellular/IMS churn never bounces NSD. */
+        internal val WIFI_NETWORK_FILTER = NsdNetworkFilter(
+            transportType = NetworkCapabilities.TRANSPORT_WIFI,
+            capability = NetworkCapabilities.NET_CAPABILITY_INTERNET,
+        )
     }
 
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
@@ -36,7 +41,7 @@ class NsdDiscoveryManager(private val context: Context) {
     private var isRegistering = false
     private var isRunning = false
     private var currentRegisteredName: String? = null
-    private var lastKnownIp: String? = null
+    @Volatile private var lastKnownIp: String? = null
     var onIpChangedListener: ((String) -> Unit)? = null
 
     private val handler = Handler(Looper.getMainLooper())
@@ -129,6 +134,17 @@ class NsdDiscoveryManager(private val context: Context) {
         }
     }
 
+    /**
+     * Re-checks local IPv4 interfaces and refreshes NSD + [onIpChangedListener] when the address
+     * changed. Used for SoftAP/hotspot transitions that do not fire the Wi-Fi STA NetworkCallback.
+     */
+    fun refreshLocalNetwork(trigger: String) {
+        handler.post {
+            if (!isRunning) return@post
+            checkNetworkChange(trigger)
+        }
+    }
+
     fun stop() {
         if (!isRunning) return
         isRunning = false
@@ -178,10 +194,12 @@ class NsdDiscoveryManager(private val context: Context) {
 
     private fun registerNetworkCallback() {
         try {
-            val request = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-            connectivityManager?.registerNetworkCallback(request, networkCallback)
+            val builder = NetworkRequest.Builder()
+            WIFI_NETWORK_FILTER.applyTo(
+                addTransport = { builder.addTransportType(it) },
+                addCapability = { builder.addCapability(it) },
+            )
+            connectivityManager?.registerNetworkCallback(builder.build(), networkCallback)
         } catch (e: Exception) {
             Log.w(TAG, "Could not register NetworkCallback: ${e.message}")
         }
@@ -195,9 +213,10 @@ class NsdDiscoveryManager(private val context: Context) {
         }
     }
 
+    @Synchronized
     private fun checkNetworkChange(trigger: String) {
         val currentIp = NetworkUtils.getLocalIPv4Address()
-        if (currentIp != lastKnownIp) {
+        if (shouldPropagateIpChange(lastKnownIp, currentIp)) {
             Log.i(TAG, "Network change detected ($trigger): old IP=$lastKnownIp, new IP=$currentIp")
             lastKnownIp = currentIp
             triggerDebouncedReRegistration()
@@ -312,3 +331,24 @@ internal class MulticastLockGuard(
         releaseLock()
     }
 }
+
+/** Captures the NetworkRequest filter applied by [NsdDiscoveryManager] so tests can assert Wi-Fi-only matching. */
+internal data class NsdNetworkFilter(
+    val transportType: Int,
+    val capability: Int,
+) {
+    fun applyTo(
+        addTransport: (Int) -> Unit,
+        addCapability: (Int) -> Unit,
+    ) {
+        addTransport(transportType)
+        addCapability(capability)
+    }
+
+    fun matches(transports: Set<Int>, capabilities: Set<Int>): Boolean =
+        transportType in transports && capability in capabilities
+}
+
+/** Returns true only when the active local IPv4 address actually changed. */
+internal fun shouldPropagateIpChange(lastKnownIp: String?, currentIp: String?): Boolean =
+    currentIp != lastKnownIp
